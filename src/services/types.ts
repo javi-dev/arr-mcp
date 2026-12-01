@@ -1247,6 +1247,15 @@ export type RetagFile = {
 export type RetagRun = { settled: true; status: string; message?: string } | { settled: false; commandId?: number; reason: string };
 
 /**
+ * A write whose last change has already been sent to the service, with the
+ * wait for it to finish separated out so the write harness can hand the
+ * instance's lane on first (#30).
+ */
+export type SentWrite<T> = {
+    wait: () => Promise<T>;
+};
+
+/**
  * Rewriting a music file's embedded tags from Lidarr's metadata, which is
  * how `fix_metadata` repairs music: the media server reads its music
  * metadata from those tags.
@@ -1258,6 +1267,8 @@ export interface TagRepairCapable {
     readTagSettings(): Promise<{ scrubAudioTags: boolean | undefined; writeAudioTags: string }>;
     /** Runs Lidarr's `RetagFiles` on those files and waits for it to settle. */
     retagFiles(artistId: string, trackFileIds: readonly number[]): Promise<RetagRun>;
+    /** Posts Lidarr's `RetagFiles` and returns a `wait` for the rest, so the instance's lane is free while it runs. */
+    startRetagFiles?(artistId: string, trackFileIds: readonly number[]): Promise<SentWrite<RetagRun>>;
 }
 
 export const hasTagRepair = (a: ServiceAdapter): a is ServiceAdapter & TagRepairCapable =>
@@ -1970,6 +1981,8 @@ export type EpisodeRemapOutcome = {
 export interface EpisodeRemapCapable {
     planEpisodeRemap(seriesId: string, reassignments: EpisodeReassignment[]): Promise<EpisodeRemapPlan>;
     runEpisodeRemap(seriesId: string, reassignments: EpisodeReassignment[]): Promise<EpisodeRemapOutcome>;
+    /** Runs the remap through posting the final `RenameFiles` and returns a `wait` for it to settle. */
+    startEpisodeRemap?(seriesId: string, reassignments: EpisodeReassignment[]): Promise<SentWrite<EpisodeRemapOutcome>>;
 }
 
 export const hasEpisodeRemap = (a: ServiceAdapter): a is ServiceAdapter & EpisodeRemapCapable =>

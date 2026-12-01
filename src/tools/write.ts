@@ -98,10 +98,34 @@ type Routing<Schema extends z.ZodObject, Adapter> =
           service?: never;
       };
 
+const LANE_ENTERED: unique symbol = Symbol('laneEntered');
+
+/** Opaque proof that `prepareConfirm` entered the instance's write lane via `enter`. */
+export type LaneEntered = { readonly [LANE_ENTERED]: ToolReply | (() => Promise<ToolReply>) };
+
+/** Context handed to `prepareConfirm` before a confirmed write enters its instance's lane. */
+export type PrepareConfirmContext<Prepared> = {
+    /** The request's cancellation signal, when the transport provides one. */
+    signal: AbortSignal | undefined;
+    /** Enters the instance's write lane, runs `plan` with `prepared`, checks the token and runs `apply`. Call once. */
+    enter: (prepared: Prepared) => Promise<LaneEntered>;
+    /** Builds the standard unspent-token refusal and logs it as denied, for cancellation or wait timeouts before `enter`. */
+    unspent: (detail: string, when?: string) => Error;
+};
+
+/** Internal marker so `handle` does not log a second `denied` row for an unspent refusal. */
+class UnspentError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'Error';
+    }
+}
+
 type WriteToolSpec<
     Schema extends z.ZodObject,
     Adapter = undefined,
-    Bound extends Record<string, unknown> = Record<string, unknown>
+    Bound extends Record<string, unknown> = Record<string, unknown>,
+    Prepared = unknown
 > = Routing<Schema, Adapter> & {
     name: string;
     /** What a client shows a person in place of `delete_episode_files`. */
@@ -119,8 +143,19 @@ type WriteToolSpec<
      * since it can be.
      */
     tier: WriteTier | ((args: z.infer<Schema>) => WriteTier);
+    /**
+     * Optional pre-lane phase for a confirmed write whose slow read-only
+     * preparation (such as `grab_release`'s indexer search) should not hold
+     * the instance's write lane (#32). Must be read-only and must call `enter`
+     * with the prepared value to verify the token and apply inside the lane.
+     */
+    prepareConfirm?(
+        args: z.infer<Schema>,
+        adapter: Adapter & ServiceAdapter,
+        ctx: PrepareConfirmContext<Prepared>
+    ): Promise<LaneEntered>;
     /** `adapter` is the one `target` resolved; a tool routed by `service` has none. */
-    plan(args: z.infer<Schema>, adapter: Adapter & ServiceAdapter): Promise<WritePlan<Bound>>;
+    plan(args: z.infer<Schema>, adapter: Adapter & ServiceAdapter, prepared?: Prepared): Promise<WritePlan<Bound>>;
     /**
      * The calls that change something. Where it returns is where the write
      * ends: a confirmed write holds its instance's lane until then and no
@@ -136,14 +171,17 @@ type WriteToolSpec<
      * Run after the harness has released the instance, so a confirmation sent
      * to it meanwhile waits for the write, not for minutes of polling (#12).
      * It must only wait and read: a call that changes something goes through
-     * `then.write`, which runs it in the instance's lane again. Not for a wait
-     * on work the service has only queued where another write could overtake
-     * it (an *arr command a direct API call can run ahead of, a job a second
-     * one queues behind while its poll budget runs), nor for a read-back
-     * another write to the same item could start over: those stay in
-     * `apply`. The library cache is dropped when `apply` returns and
-     * again when this ends; the audit row is settled once it returns, so a
-     * throw here records the write as failed, as a throw from `apply` does.
+     * `then.write`, which runs it in the instance's lane again. Where a wait
+     * leaves queued work or an unsettled refresh that another write to the
+     * same item could overtake or repeat (an *arr `RenameFiles` or `RetagFiles`
+     * command in #30, or a media-server `fix_metadata` read-back in #32), the
+     * tool registers its own per-item guard before `apply` returns so
+     * conflicting plans refuse while unrelated writes proceed. A wait where
+     * the whole instance is single-job (`sync_database` on Profilarr) or
+     * holds a server-wide setting (a rotated rename's first pass) stays in
+     * `apply`. The library cache is dropped when `apply` returns and again
+     * when this ends; the audit row is settled once it returns, so a throw
+     * here records the write as failed, as a throw from `apply` does.
      */
     afterWrite?(sent: unknown, then: AfterWrite): Promise<unknown>;
     /**
@@ -621,8 +659,9 @@ function scrubbedError(err: unknown): unknown {
 export function registerWriteTool<
     Schema extends z.ZodObject,
     Adapter = undefined,
-    Bound extends Record<string, unknown> = Record<string, unknown>
->(server: McpServer, context: WriteContext, spec: WriteToolSpec<Schema, Adapter, Bound>): void {
+    Bound extends Record<string, unknown> = Record<string, unknown>,
+    Prepared = unknown
+>(server: McpServer, context: WriteContext, spec: WriteToolSpec<Schema, Adapter, Bound, Prepared>): void {
     const { permissions, confirm, audit, library } = context;
     // Resolved once per registration, not per call: the context is rebuilt per
     // request, so a tool registered from it already belongs to one credential.
@@ -826,18 +865,18 @@ export function registerWriteTool<
             // row names the host whichever way it reaches the audit. A refusal before
             // the plan has only the arguments, so it records `rawTarget` instead.
             deny(service, scrubUrls(target), detail);
-            return new Error(
+            return new UnspentError(
                 `Not applied: ${detail}. This request did not use its confirmation token: call ${spec.name} again with the same arguments and token${when}. ` +
                     'The call plans again against the state then: if another write has made the change, it can find nothing to do or nothing left to act on; if another request used the same token, it is refused as already used; otherwise it applies, or comes back as a fresh preview with a new token if this one has expired or no longer matches what the plan finds.'
             );
         };
 
-        const proceed = async (): Promise<ToolReply | (() => Promise<ToolReply>)> => {
+        const proceed = async (prepared?: Prepared): Promise<ToolReply | (() => Promise<ToolReply>)> => {
             const initialGen = presented === undefined && !dryRun ? (writeGenerations.get(service) ?? 0) : undefined;
             let genBefore = initialGen;
             let plan: WritePlan<Bound>;
             try {
-                plan = await spec.plan(args, adapter);
+                plan = await spec.plan(args, adapter, prepared);
                 // A non-dry-run call without `confirm` does not wait for the lane. If a
                 // write in the lane completed or sealed while `plan` was reading and
                 // `plan` returned a no-op, re-plan against the post-write state (#36).
@@ -847,7 +886,7 @@ export function registerWriteTool<
                     const genNow = writeGenerations.get(service) ?? 0;
                     if (genNow === genBefore) break;
                     genBefore = genNow;
-                    plan = await spec.plan(args, adapter);
+                    plan = await spec.plan(args, adapter, prepared);
                 }
                 if (genBefore !== undefined && initialGen !== undefined && plan.noop === true && signal?.aborted !== true) {
                     if ((writeGenerations.get(service) ?? 0) !== genBefore) {
@@ -1133,17 +1172,43 @@ export function registerWriteTool<
         const finish = async (reply: ToolReply | (() => Promise<ToolReply>)): Promise<ToolReply> => (typeof reply === 'function' ? reply() : reply);
         if (presented === undefined || dryRun) return finish(await proceed());
         if (signal?.aborted === true) throw unspent(rawTarget(args), 'the request was cancelled before this write started');
-        // A confirm call holds its instance's lane from the plan's reads to the
-        // end of its apply, so the state its token is checked against is still
-        // the state it writes over. Everything else runs at once.
-        const turn = await inLane(service, signal, proceed);
-        if (turn.ran) return finish(turn.value);
-        throw unspent(
-            rawTarget(args),
-            turn.why === 'busy'
-                ? `another confirmed write to ${service} was still running after ${LANE_WAIT_MS / 1000} seconds`
-                : `the request was cancelled while it waited for another confirmed write to ${service} to finish`,
-            ' once that write has finished'
-        );
+        const enterInLane = async (prepared?: Prepared): Promise<ToolReply | (() => Promise<ToolReply>)> => {
+            // A confirm call holds its instance's lane from the plan's reads to the
+            // end of its apply, so the state its token is checked against is still
+            // the state it writes over. Everything else runs at once.
+            const turn = await inLane(service, signal, () => proceed(prepared));
+            if (turn.ran) return turn.value;
+            throw unspent(
+                rawTarget(args),
+                turn.why === 'busy'
+                    ? `another confirmed write to ${service} was still running after ${LANE_WAIT_MS / 1000} seconds`
+                    : `the request was cancelled while it waited for another confirmed write to ${service} to finish`,
+                ' once that write has finished'
+            );
+        };
+        if (spec.prepareConfirm !== undefined) {
+            let entered = false;
+            const enter = async (prepared: Prepared): Promise<LaneEntered> => {
+                if (entered) throw new Error(`${spec.name} prepareConfirm called enter more than once`);
+                entered = true;
+                if (signal?.aborted === true) {
+                    throw unspent(rawTarget(args), 'the request was cancelled while this write was being prepared');
+                }
+                return { [LANE_ENTERED]: await enterInLane(prepared) };
+            };
+            let result: LaneEntered;
+            try {
+                result = await spec.prepareConfirm(args, adapter, {
+                    signal,
+                    enter,
+                    unspent: (detail, when) => unspent(rawTarget(args), detail, when)
+                });
+            } catch (err) {
+                if (!entered && !(err instanceof UnspentError)) refused(service, err);
+                throw err;
+            }
+            return finish(result[LANE_ENTERED]);
+        }
+        return finish(await enterInLane());
     }
 }

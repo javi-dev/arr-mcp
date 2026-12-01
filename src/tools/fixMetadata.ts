@@ -18,6 +18,7 @@ import { logger } from '../core/logger.ts';
 import { unfenced } from '../core/titleMatch.ts';
 import type { IdentityResolver } from '../core/identity.ts';
 import { ArtistTitleRefusal, BookTitleRefusal, filmOrSeriesMatch, isFilmOrSeries, type FilmOrSeries, type MergedItem } from '../core/resolver.ts';
+import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
 import {
     hasMediaDetails,
     hasMetadataInspect,
@@ -31,6 +32,8 @@ import {
     type MetadataInspectCapable,
     type MetadataRepairCapable,
     type RetagFile,
+    type RetagRun,
+    type SentWrite,
     type ServiceAdapter,
     type TagRepairCapable
 } from '../services/types.ts';
@@ -175,7 +178,27 @@ const tagValue = (v: string): string => (unfenced(v) === '' ? '(empty)' : v);
 const describeRetag = (f: RetagFile, service: string): string =>
     `${fileName(f.path, service)} (#${f.trackFileId}): ${f.changes.map(c => `${c.field} ${tagValue(c.oldValue)} → ${tagValue(c.newValue)}`).join('; ')}`;
 
+/**
+ * Media-server items whose `fix_metadata` repair is in flight or waiting in
+ * read-back (`afterWrite`). Moving the read-back out of the media server's
+ * write lane lets other writes proceed, while this guard stops a second repair
+ * of the same item from planning against the old mismatch and sending the
+ * match and refresh again (#32).
+ */
+const activeRepairsByAdapter = new WeakMap<ServiceAdapter, Map<string, symbol>>();
+const repairItemKey = (itemId: string): string => itemId.trim().toLowerCase();
+
+function activeRepairsOf(adapter: ServiceAdapter): Map<string, symbol> {
+    let table = activeRepairsByAdapter.get(adapter);
+    if (table === undefined) {
+        table = new Map();
+        activeRepairsByAdapter.set(adapter, table);
+    }
+    return table;
+}
+
 async function planRetag(adapter: Lidarr, artistId: string, files: readonly number[] | undefined): Promise<WritePlan> {
+    await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: artistId });
     // The artist is read too: Lidarr previews an unknown artist as an empty
     // list, which would otherwise read as "nothing to fix".
     const [artist, preview, settings] = await Promise.all([
@@ -247,9 +270,12 @@ async function planRetag(adapter: Lidarr, artistId: string, files: readonly numb
  * preview of the bound files is what says whether they now match, and only
  * that far: Lidarr's preview also leaves out a file it cannot read.
  */
-async function applyRetag(adapter: Lidarr, bound: { artistId: string; files: number[]; scrub: boolean | null; albums: number[] | null }) {
+async function finishRetag(
+    adapter: Lidarr,
+    bound: { artistId: string; files: number[]; scrub: boolean | null; albums: number[] | null },
+    run: RetagRun
+) {
     const n = bound.files.length;
-    const run = await adapter.retagFiles(bound.artistId, bound.files);
     // Scrub deletes a file's tags before writing them, and a write that then
     // fails leaves the file with none (`AudioTagService.WriteTags`).
     const scrubbed =
@@ -743,8 +769,33 @@ export function registerFixMetadata(
                 }
             }
             const { adapter, identity } = chooseServer(servers, service, id);
+            if (id !== undefined) {
+                const prefix = `${adapter.id}:`;
+                const rawItemId = id.startsWith(prefix) ? id.slice(prefix.length) : id;
+                if (activeRepairsByAdapter.get(adapter)?.has(repairItemKey(rawItemId)) === true) {
+                    throw new ServiceError(
+                        'UpstreamError',
+                        adapter.id,
+                        `${serverName(adapter)} is still settling a fix_metadata repair for item ${rawItemId}`,
+                        {
+                            remedy: 'Wait for the first repair to finish checking whether the refresh held before previewing or confirming another repair on this item.'
+                        }
+                    );
+                }
+            }
             const viewer = await identity.resolve(user);
             const series = id !== undefined ? await resolveById(loader, id, adapter) : await resolve(loader, query ?? '', adapter, adapter.id === servers.secondary?.adapter.id);
+
+            if (activeRepairsByAdapter.get(adapter)?.has(repairItemKey(series.itemId)) === true) {
+                throw new ServiceError(
+                    'UpstreamError',
+                    adapter.id,
+                    `${serverName(adapter)} is still settling a fix_metadata repair for ${series.title} (${series.itemId})`,
+                    {
+                        remedy: 'Wait for the first repair to finish checking whether the refresh held before previewing or confirming another repair on this item.'
+                    }
+                );
+            }
 
             let parts: readonly (EpisodeRecord | MovieRecord)[];
             let mismatches: Mismatch[];
@@ -978,13 +1029,17 @@ ${note}`;
                 // The Lidarr the token's target names, not a fresh resolve.
                 const target = lidarrTarget(music, plan.target);
                 if (target === undefined) throw new ServiceError('NotFound', 'lidarr', `${plan.target} is no longer a configured Lidarr artist`);
-                return applyRetag(target.adapter, bound);
+                const sent: SentWrite<RetagRun> =
+                    target.adapter.startRetagFiles !== undefined
+                        ? await target.adapter.startRetagFiles(bound.artistId, bound.files)
+                        : { wait: () => target.adapter.retagFiles(bound.artistId, bound.files) };
+                return { kind: 'retag' as const, adapter: target.adapter, bound, sent };
             }
             if (bound.kind === 'book') {
                 if (books === undefined) throw new ServiceError('NotFound', 'grimmory', 'no Grimmory is configured');
                 const changes = bound.changes ?? {};
                 await books.writeBookMetadata(bound.itemId, changes);
-                return { changed: Object.keys(changes) };
+                return { kind: 'book' as const, result: { changed: Object.keys(changes) } };
             }
             const { adapter, identity } = chooseServer(servers, bound.server, undefined);
             const viewer = await identity.resolve(user);
@@ -1002,98 +1057,163 @@ ${note}`;
 
             const before = await read(true);
 
-            // Exactly the id the preview named and the token bound.
-            const { settled, matchedTo } = await adapter.repairMetadata(series.itemId, bound.providerId ?? {});
-            const matched =
-                matchedTo === undefined ? '' : ` Matched to ${titled(matchedTo.name, matchedTo.year)}.`;
-
-            /**
-             * A queued refresh is read until an improvement holds across two
-             * reads, or the wait runs out. One read straight after was wrong in
-             * three of four live Plex applies: twice it caught a show mid-rebuild
-             * with nothing to compare and called that repaired, once it read a
-             * film before the refresh landed and called that a failure.
-             */
-            // The write has landed by now, so a failed read is "not settled
-            // yet", never an error: a live repair succeeded and was reported
-            // as a 503.
-            let readError: string | undefined;
-            const readAfter = async (): Promise<Reading | undefined> => {
-                try {
-                    return await read();
-                } catch (err) {
-                    if (!(err instanceof ServiceError) || !STILL_SETTLING.has(err.kind)) throw err;
-                    readError = err.detail;
-                    return undefined;
-                }
+            // Guard this item before sending the repair so a concurrent preview
+            // or a later confirmation released into the lane cannot plan a second
+            // repair of the same item while this one is in flight or settling (#32).
+            const key = repairItemKey(series.itemId);
+            const guardToken = Symbol(`repair:${adapter.id}:${series.itemId}`);
+            const repairs = activeRepairsOf(adapter);
+            repairs.set(key, guardToken);
+            let settled: boolean;
+            let matchedTo: { name: string; year?: string } | undefined;
+            try {
+                // Exactly the id the preview named and the token bound.
+                ({ settled, matchedTo } = await adapter.repairMetadata(series.itemId, bound.providerId ?? {}));
+            } catch (err) {
+                if (repairs.get(key) === guardToken) repairs.delete(key);
+                throw err;
+            }
+            return {
+                kind: 'media' as const,
+                adapter,
+                series,
+                providerId: bound.providerId,
+                before,
+                settled,
+                matchedTo,
+                read,
+                key,
+                guardToken
             };
+        },
 
-            const improved = (r: Reading | undefined): boolean =>
-                r !== undefined && r.compared >= before.compared && r.mismatches.length < before.mismatches.length;
-            let after = await readAfter();
-            let held = settled && improved(after);
-            let waitedMs = 0;
-            while (!settled && waitedMs < timing.waitMs) {
-                await timing.sleep(timing.pollMs);
-                waitedMs += timing.pollMs;
-                const next = await readAfter();
-                held = improved(after) && improved(next) && next?.mismatches.length === after?.mismatches.length;
-                if (next !== undefined) after = next;
-                if (held) break;
+        // Lidarr's RetagFiles poll and verification read-back (#30) and the
+        // Jellyfin, Emby and Plex read-back wait (#32) only wait and read, so
+        // they run after the write harness has released the instance's lane.
+        async afterWrite(sent) {
+            const payload = sent as
+                | { kind: 'book'; result: { changed: string[] } }
+                | {
+                      kind: 'retag';
+                      adapter: Lidarr;
+                      bound: { artistId: string; files: number[]; scrub: boolean | null; albums: number[] | null };
+                      sent: SentWrite<RetagRun>;
+                  }
+                | {
+                      kind: 'media';
+                      adapter: MediaServer;
+                      series: { itemId: string; kind: 'movie' | 'series'; title: string };
+                      providerId?: { tvdbId?: number; tmdbId?: number };
+                      before: Reading;
+                      settled: boolean;
+                      matchedTo?: { name: string; year?: string };
+                      read: (locks?: boolean) => Promise<Reading>;
+                      key: string;
+                      guardToken: symbol;
+                  };
+
+            if (payload.kind === 'book') return payload.result;
+            if (payload.kind === 'retag') {
+                const run = await payload.sent.wait();
+                return finishRetag(payload.adapter, payload.bound, run);
             }
 
-            const b = before.mismatches.length;
-            const unit = series.kind === 'movie' ? 'file' : 'episodes';
-            const waited = `${Math.round(waitedMs / 1000)} seconds`;
+            const { adapter, series, providerId, before, settled, matchedTo, read, key, guardToken } = payload;
+            try {
+                const matched =
+                    matchedTo === undefined ? '' : ` Matched to ${titled(matchedTo.name, matchedTo.year)}.`;
 
-            if (after === undefined) {
+                /**
+                 * A queued refresh is read until an improvement holds across two
+                 * reads, or the wait runs out. One read straight after was wrong in
+                 * three of four live Plex applies: twice it caught a show mid-rebuild
+                 * with nothing to compare and called that repaired, once it read a
+                 * film before the refresh landed and called that a failure.
+                 */
+                // The write has landed by now, so a failed read is "not settled
+                // yet", never an error: a live repair succeeded and was reported
+                // as a 503.
+                let readError: string | undefined;
+                const readAfter = async (): Promise<Reading | undefined> => {
+                    try {
+                        return await read();
+                    } catch (err) {
+                        if (!(err instanceof ServiceError) || !STILL_SETTLING.has(err.kind)) throw err;
+                        readError = err.detail;
+                        return undefined;
+                    }
+                };
+
+                const improved = (r: Reading | undefined): boolean =>
+                    r !== undefined && r.compared >= before.compared && r.mismatches.length < before.mismatches.length;
+                let after = await readAfter();
+                let held = settled && improved(after);
+                let waitedMs = 0;
+                while (!settled && waitedMs < timing.waitMs) {
+                    await timing.sleep(timing.pollMs);
+                    waitedMs += timing.pollMs;
+                    const next = await readAfter();
+                    held = improved(after) && improved(next) && next?.mismatches.length === after?.mismatches.length;
+                    if (next !== undefined) after = next;
+                    if (held) break;
+                }
+
+                const b = before.mismatches.length;
+                const unit = series.kind === 'movie' ? 'file' : 'episodes';
+                const waited = `${Math.round(waitedMs / 1000)} seconds`;
+
+                if (after === undefined) {
+                    return {
+                        mismatchesBefore: b,
+                        comparedBefore: before.compared,
+                        verified: false,
+                        note: `NOT VERIFIED: the repair was accepted, but ${serverName(adapter)} answered every read after it with an error (${readError ?? 'unknown'}) for ${waited}, so the result could not be checked.${matched} That usually means it is still refreshing the item. Run get_metadata_issues again in a few minutes.`
+                    };
+                }
+                const a = after.mismatches.length;
+                const lockedBefore = before.mismatches.filter(m => m.locked === true).length;
+                const lockNote =
+                    lockedBefore === 0
+                        ? ''
+                        : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
+
+                /**
+                 * The write succeeding and the problem being fixed are two different
+                 * facts, and this tool used to report only the first. A live run
+                 * returned `applied: true` having changed nothing at all, which is
+                 * the reassuring lie every other part of this file is written to
+                 * avoid, so the outcome is stated in its own words here.
+                 *
+                 * Whether an unchanged count is a failure depends on which call ran.
+                 * On Jellyfin the identify path finishes the refresh before it
+                 * answers, so its result is final and an unchanged count means it
+                 * genuinely did nothing. A queued refresh (Jellyfin's plain one,
+                 * and Emby's and Plex's always) has no done signal, so it gets the
+                 * wait above and an honest "not verified" when that runs out.
+                 */
                 return {
                     mismatchesBefore: b,
+                    mismatchesAfter: a,
                     comparedBefore: before.compared,
-                    verified: false,
-                    note: `NOT VERIFIED: the repair was accepted, but ${serverName(adapter)} answered every read after it with an error (${readError ?? 'unknown'}) for ${waited}, so the result could not be checked.${matched} That usually means it is still refreshing the item. Run get_metadata_issues again in a few minutes.`
+                    comparedAfter: after.compared,
+                    verified: held,
+                    note: held
+                        ? `Repaired: ${b - a} of ${b} mismatches are gone.${matched}` +
+                          (settled ? '' : ` That held across two reads ${Math.round(timing.pollMs / 1000)} seconds apart.`)
+                        : after.compared < before.compared
+                          ? `NOT VERIFIED: ${serverName(adapter)} was still rebuilding the item after ${waited}. The last read compared ${after.compared} of the ${before.compared} ${unit} compared before the repair, so its count says nothing yet.${matched} Run get_metadata_issues again in a few minutes.`
+                          : settled && a >= b
+                            ? `NOT FIXED: the re-identify completed and ${a} mismatches remain, the same as before. This is a final answer rather than an early one, because the server finished the work before replying. An episode's season and number are stored on the item from the original scan and no refresh re-derives them, so the repair that works is trigger_scan with action "rename" on the managing Radarr or Sonarr, then trigger_scan on the media server.`
+                            : `NOT VERIFIED: ${a} of ${b} mismatches remain after waiting ${waited}${a < b ? ', and that count did not hold across a second read' : ''}.${matched}${lockNote} ` +
+                              (providerId === undefined
+                                  ? 'No provider id could be pinned, so this was a plain refresh, which the server queues. '
+                                  : 'The server queues the refresh and finishes it in the background. ') +
+                              'Run get_metadata_issues again in a few minutes. If they are still there, this repair does not fix them.'
                 };
+            } finally {
+                const repairs = activeRepairsByAdapter.get(adapter);
+                if (repairs?.get(key) === guardToken) repairs.delete(key);
             }
-            const a = after.mismatches.length;
-            const lockedBefore = before.mismatches.filter(m => m.locked === true).length;
-            const lockNote =
-                lockedBefore === 0
-                    ? ''
-                    : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
-
-            /**
-             * The write succeeding and the problem being fixed are two different
-             * facts, and this tool used to report only the first. A live run
-             * returned `applied: true` having changed nothing at all, which is
-             * the reassuring lie every other part of this file is written to
-             * avoid, so the outcome is stated in its own words here.
-             *
-             * Whether an unchanged count is a failure depends on which call ran.
-             * On Jellyfin the identify path finishes the refresh before it
-             * answers, so its result is final and an unchanged count means it
-             * genuinely did nothing. A queued refresh (Jellyfin's plain one,
-             * and Emby's and Plex's always) has no done signal, so it gets the
-             * wait above and an honest "not verified" when that runs out.
-             */
-            return {
-                mismatchesBefore: b,
-                mismatchesAfter: a,
-                comparedBefore: before.compared,
-                comparedAfter: after.compared,
-                verified: held,
-                note: held
-                    ? `Repaired: ${b - a} of ${b} mismatches are gone.${matched}` +
-                      (settled ? '' : ` That held across two reads ${Math.round(timing.pollMs / 1000)} seconds apart.`)
-                    : after.compared < before.compared
-                      ? `NOT VERIFIED: ${serverName(adapter)} was still rebuilding the item after ${waited}. The last read compared ${after.compared} of the ${before.compared} ${unit} compared before the repair, so its count says nothing yet.${matched} Run get_metadata_issues again in a few minutes.`
-                      : settled && a >= b
-                        ? `NOT FIXED: the re-identify completed and ${a} mismatches remain, the same as before. This is a final answer rather than an early one, because the server finished the work before replying. An episode's season and number are stored on the item from the original scan and no refresh re-derives them, so the repair that works is trigger_scan with action "rename" on the managing Radarr or Sonarr, then trigger_scan on the media server.`
-                        : `NOT VERIFIED: ${a} of ${b} mismatches remain after waiting ${waited}${a < b ? ', and that count did not hold across a second read' : ''}.${matched}${lockNote} ` +
-                          (bound.providerId === undefined
-                              ? 'No provider id could be pinned, so this was a plain refresh, which the server queues. '
-                              : 'The server queues the refresh and finishes it in the background. ') +
-                          'Run get_metadata_issues again in a few minutes. If they are still there, this repair does not fix them.'
-            };
         }
     });
 }

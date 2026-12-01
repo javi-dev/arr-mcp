@@ -2,6 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { type ServiceId, serviceOf, VALUES_KEY } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
+import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
 import {
     hasCommandStatus,
     hasBookLibraryScan,
@@ -234,6 +235,11 @@ export function registerTriggerScan(
 
             if (id !== undefined) {
                 const adapter = findItemAdapter(adapters, service, instance);
+                if (adapter.type === 'sonarr') {
+                    await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'series', itemId: id });
+                } else if (adapter.type === 'lidarr') {
+                    await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: id });
+                }
                 // Read first, so the preview names a title rather than a
                 // number and a wrong id fails here rather than as a queued
                 // command that runs against nothing.

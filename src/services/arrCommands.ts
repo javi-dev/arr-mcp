@@ -219,7 +219,7 @@ export const COMMAND_WAIT_MS = 180_000;
 
 /** Sonarr's terminal states. `completed` is not success on its own: see
  *  `renamedCount` below for the command that lies about it. */
-const SETTLED = new Set(['completed', 'failed', 'aborted', 'cancelled']);
+export const SETTLED_COMMAND_STATUSES = new Set(['completed', 'failed', 'aborted', 'cancelled']);
 
 type RawCommandDetail = RawCommand & { message?: string; result?: string };
 
@@ -240,7 +240,7 @@ export async function awaitArrCommand(
     for (;;) {
         const row = await http.get<RawCommandDetail>(`${http.apiRoot}/command/${commandId}`);
         const status = (row.status ?? 'unknown').toLowerCase();
-        if (SETTLED.has(status)) {
+        if (SETTLED_COMMAND_STATUSES.has(status)) {
             return {
                 status,
                 ...(row.result === undefined ? {} : { result: row.result }),

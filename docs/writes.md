@@ -295,28 +295,55 @@ holds up nothing. It can move a torrent out of
 something else has started it. When that read fails, `state_unread` says the
 lists are what was last seen.
 
-Other waits still hold the lane, because the change has not been made, or could
-still be started over, while they run:
+Other long waits also release the instance's lane, with narrower guards that
+block only the writes that would race with them:
 
-- Radarr, Sonarr and Lidarr only queue a command, and a write they take
-  straight through their API, such as deleting a file, would run ahead of it.
-  So each *arr command that a rename, an import or a Lidarr retag waits on holds
-  the lane (up to three minutes each).
-- A Jellyfin identify and a Plex match and refresh are the change itself, and
-  the server holds the request open while it makes it (up to two minutes each).
-  The reads after them that check whether the repair held stay in the lane too:
-  a second repair of the same item planned before the first settled would send
-  it again.
-- A `grab_release` confirm runs the indexer search again before it grabs (often
-  15 seconds or more, up to two minutes), because the *arr grabs from the
-  results of its own last search.
+- **Remap `RenameFiles` and Lidarr `RetagFiles` waits.** Once a remap has
+  finished `ManualImport` (and, on a rotated rename, finished the first pass
+  and put Sonarr's naming format back), posting the final `RenameFiles`
+  releases the Sonarr lane while arr-mcp waits for it to settle (up to three
+  minutes). Lidarr's `RetagFiles` releases the Lidarr lane the same way. While
+  that command is `queued` or `started`, conflicting plans for the same series
+  or artist (such as `delete_episode_files`, `delete_media`, `update_media`,
+  a second `fix_metadata` retag, another remap, or an item `trigger_scan`) are
+  refused without spending a confirmation token, so direct API writes cannot
+  overtake the queued command and a second `RetagFiles` cannot queue over the
+  first. Writes to other items on the same instance run without waiting. If
+  arr-mcp stops waiting before the command finishes (timeout, polling error, or
+  no command id), later conflicting plans check the service's live command
+  status and clear the guard once the command has settled.
+- **`grab_release` indexer re-searches.** A `grab_release` confirmation on
+  Radarr, Sonarr, Whisparr, Lidarr or Shelfmark runs its slow release search
+  (often 15 seconds or more, up to two minutes) outside the write lane, then
+  acquires the lane for token verification and the grab POST. On the *arrs,
+  a per-instance release-cache guard tracks concurrent searches: if a search
+  for another item may have overwritten that `(indexerId, guid)` in the *arr's
+  cache (or failed ambiguously while in flight), arr-mcp re-runs the search
+  exclusively before entering the write lane to POST, so the grab always uses
+  this item's mapping. Magnet grabs have no search and stay inside the torrent
+  client's write lane so duplicate checks stay serialised.
+- **`fix_metadata` read-backs on Jellyfin, Emby and Plex.** Once the identify
+  or match and refresh call returns, the lane is released for the read-back
+  wait (up to 30 seconds). A per-item guard refuses overlapping `fix_metadata`
+  previews or confirmations for the same item on that media server until the
+  read-back finishes, while writes to other items proceed.
+
+The remaining waits still hold the lane, because the write itself is in flight
+or changes server-wide state:
+
+- A remap's `ManualImport` command and the first pass of a rotated rename
+  (while the temporary episode naming format is live).
+- A Jellyfin or Emby identify and a Plex match and refresh, where the server
+  holds the request open while making the change (up to two minutes each).
+- A Lidarr grab POST (which waits until Lidarr hands the release to the
+  download client) and magnet adds.
 - `sync_database` follows Profilarr's job (up to about 23 seconds). Profilarr
   runs one job at a time, so a second sync let in meanwhile would spend its own
   poll budget queued behind the first.
 
-Some applies wait more than once: an import that remaps episodes and renames
-them once can hold the lane for about six minutes, one that has to rotate file
-names for about nine, and a Plex match followed by a refresh for about four. A
+Some applies still wait more than once inside the lane: a rotated remap can
+hold the lane across `ManualImport` and the first rename pass (up to about six
+minutes), and a Plex match followed by a refresh for about four. A
 confirmation sent to that instance meanwhile is refused after 30 seconds without
 being applied, and can be sent again with the same token until that token
 expires, five minutes after its preview. The retry plans again against the state

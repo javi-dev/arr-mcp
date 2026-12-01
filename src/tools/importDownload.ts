@@ -3,6 +3,7 @@ import * as z from 'zod/v4';
 import { type ServiceId, serviceOf } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
 import type { NextStep } from '../core/nextStep.ts';
+import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
 import {
     hasBookLibraryScan,
     hasEpisodeRemap,
@@ -12,9 +13,11 @@ import {
     hasUserLibrary,
     type BookLibraryScanCapable,
     type EpisodeRemapCapable,
+    type EpisodeRemapOutcome,
     type ImportMapping,
     type ManualImportCapable,
     type PostProcessCapable,
+    type SentWrite,
     type ServiceAdapter
 } from '../services/types.ts';
 import { libraryList, resolveBookLibrary } from './bookLibraries.ts';
@@ -221,6 +224,7 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
         }
 
         const adapter = findRemapAdapter(adapters, service, instance);
+        await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'series', itemId: id });
         const { moves, emptied, rotation, chain } = await adapter.planEpisodeRemap(id, reassignments);
         const target = `${adapter.id}:${id}`;
 
@@ -362,36 +366,51 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
     };
 }
 
-async function applyImportAction(adapters: readonly ServiceAdapter[], plan: WritePlan, args: ImportArgs): Promise<string> {
+type SentImportAction =
+    | { kind: 'done'; text: string }
+    | { kind: 'remap'; remapperId: string; seriesId: string; sent: SentWrite<EpisodeRemapOutcome> };
+
+function formatRemapOutcome(
+    adapters: readonly ServiceAdapter[],
+    remapperId: string,
+    id: string,
+    { renamed, blocked, caughtInWindow }: EpisodeRemapOutcome
+): string {
+    // Unlike everything else here, this one has already finished:
+    // the rename needs the ids the reassignment assigns, so it
+    // waits for the first command before sending the second.
+    const done = `${remapperId} reassigned the files of series ${id} and renamed ${renamed} of them.`;
+    const caught =
+        caughtInWindow === undefined || caughtInWindow.length === 0
+            ? ''
+            : ` ${caughtInWindow.length} file(s) were imported by ${remapperId} while the temporary naming format was live, so they carry it in their names and need renaming back: ${caughtInWindow.join('; ')}.`;
+
+    if (blocked.length === 0) {
+        // The rescan is a `next_steps` entry when there is a server to name it for.
+        const rescan = scannableMediaServers(adapters).length > 0 ? '' : '. Rescan your media server so it picks the new names up';
+        return `${done} The files and the episodes now agree${rescan}.${caught}`;
+    }
+
+    return (
+        `${done} ${blocked.length} kept the old name, because the name each one wants is still on disk, held by another file: ` +
+        `${blocked.map(b => `${b.path} wants ${b.wants}`).join('; ')}. ` +
+        `The reassignment is correct and complete either way. Only those filenames are behind, and ${remapperId} plays by the reassignment, not the name. ` +
+        `If the holder is a file this remap also moved, running trigger_scan with action "rename" and id ${id} again finishes it, once per link in the chain.${caught}`
+    );
+}
+
+async function applyImportAction(adapters: readonly ServiceAdapter[], plan: WritePlan, args: ImportArgs): Promise<SentImportAction> {
     const { service, instance, action, id, download_id, reassignments, mapping } = args;
     const resolved = resolveInstance(adapters, service, instance);
-    if (hasBookLibraryScan(resolved)) return applyBookdropImport(resolved, plan);
+    if (hasBookLibraryScan(resolved)) return { kind: 'done', text: await applyBookdropImport(resolved, plan) };
 
     if (action === 'remap' && id !== undefined && reassignments !== undefined) {
         const remapper = findRemapAdapter(adapters, service, instance);
-        const { renamed, blocked, caughtInWindow } = await remapper.runEpisodeRemap(id, reassignments);
-
-        // Unlike everything else here, this one has already finished:
-        // the rename needs the ids the reassignment assigns, so it
-        // waits for the first command before sending the second.
-        const done = `${remapper.id} reassigned the files of series ${id} and renamed ${renamed} of them.`;
-        const caught =
-            caughtInWindow === undefined || caughtInWindow.length === 0
-                ? ''
-                : ` ${caughtInWindow.length} file(s) were imported by ${remapper.id} while the temporary naming format was live, so they carry it in their names and need renaming back: ${caughtInWindow.join('; ')}.`;
-
-        if (blocked.length === 0) {
-            // The rescan is a `next_steps` entry when there is a server to name it for.
-            const rescan = scannableMediaServers(adapters).length > 0 ? '' : '. Rescan your media server so it picks the new names up';
-            return `${done} The files and the episodes now agree${rescan}.${caught}`;
-        }
-
-        return (
-            `${done} ${blocked.length} kept the old name, because the name each one wants is still on disk, held by another file: ` +
-            `${blocked.map(b => `${b.path} wants ${b.wants}`).join('; ')}. ` +
-            `The reassignment is correct and complete either way. Only those filenames are behind, and ${remapper.id} plays by the reassignment, not the name. ` +
-            `If the holder is a file this remap also moved, running trigger_scan with action "rename" and id ${id} again finishes it, once per link in the chain.${caught}`
-        );
+        const sent =
+            remapper.startEpisodeRemap !== undefined
+                ? await remapper.startEpisodeRemap(id, reassignments)
+                : { wait: () => remapper.runEpisodeRemap(id, reassignments) };
+        return { kind: 'remap', remapperId: remapper.id, seriesId: id, sent };
     }
 
     if (action === 'postprocess' && download_id !== undefined) {
@@ -399,15 +418,27 @@ async function applyImportAction(adapters: readonly ServiceAdapter[], plan: Writ
         const outcome = await processor.runPostProcess(download_id, String(plan.args?.historyId));
         const { title } = outcome.target;
         if (outcome.state === 'running') {
-            return `${processor.id} is post-processing ${title} again, now ${outcome.status}. It keeps running in the background: get_queue shows it until it is back in history, and get_history then says how it finished. Radarr, Sonarr or Lidarr imports the result on its next queue check, or use import_download on it then.`;
+            return {
+                kind: 'done',
+                text: `${processor.id} is post-processing ${title} again, now ${outcome.status}. It keeps running in the background: get_queue shows it until it is back in history, and get_history then says how it finished. Radarr, Sonarr or Lidarr imports the result on its next queue check, or use import_download on it then.`
+            };
         }
         if (outcome.state === 'removed') {
-            return `${processor.id} ran post-processing again on ${title}, and it is no longer in ${processor.id}'s queue or history: Radarr, Sonarr or Lidarr usually imports a finished download and removes it from the client. Check get_queue and get_history on the *arr to see whether it was imported.`;
+            return {
+                kind: 'done',
+                text: `${processor.id} ran post-processing again on ${title}, and it is no longer in ${processor.id}'s queue or history: Radarr, Sonarr or Lidarr usually imports a finished download and removes it from the client. Check get_queue and get_history on the *arr to see whether it was imported.`
+            };
         }
         if (outcome.event === 'imported') {
-            return `${processor.id} ran post-processing again on ${title}, and it finished as ${outcome.status}. Radarr, Sonarr or Lidarr imports the result on its next queue check, or use import_download on it now.`;
+            return {
+                kind: 'done',
+                text: `${processor.id} ran post-processing again on ${title}, and it finished as ${outcome.status}. Radarr, Sonarr or Lidarr imports the result on its next queue check, or use import_download on it now.`
+            };
         }
-        return `${processor.id} ran post-processing again on ${title}, and it finished as ${outcome.status}: it did not succeed this time either, so whatever broke it before still does. Nothing new is there to import. get_history has the stages that failed.`;
+        return {
+            kind: 'done',
+            text: `${processor.id} ran post-processing again on ${title}, and it finished as ${outcome.status}: it did not succeed this time either, so whatever broke it before still does. Nothing new is there to import. get_history has the stages that failed.`
+        };
     }
 
     if (action === 'import' && download_id !== undefined) {
@@ -417,7 +448,10 @@ async function applyImportAction(adapters: readonly ServiceAdapter[], plan: Writ
             toImportMapping(mapping),
             plan.args?.paths as string[] | undefined
         );
-        return `${importer.id} queued ${queued.name} for download ${download_id}. Importing runs in the background. Check get_queue and get_stack_health's \`commands\` rather than expecting it to be done now.`;
+        return {
+            kind: 'done',
+            text: `${importer.id} queued ${queued.name} for download ${download_id}. Importing runs in the background. Check get_queue and get_stack_health's \`commands\` rather than expecting it to be done now.`
+        };
     }
 
     throw new Error(`${action} is missing what it needs: preview it again.`);
@@ -520,6 +554,12 @@ export function registerImportDownload(server: McpServer, context: WriteContext,
         plan: args => planImportAction(adapters, args),
         followUps: (_outcome, args) => importFollowUps(adapters, args),
         applied: outcomeText,
-        apply: (plan, args) => applyImportAction(adapters, plan, args)
+        apply: (plan, args) => applyImportAction(adapters, plan, args),
+        async afterWrite(sent) {
+            const payload = sent as SentImportAction;
+            if (payload.kind === 'done') return payload.text;
+            const outcome = await payload.sent.wait();
+            return formatRemapOutcome(adapters, payload.remapperId, payload.seriesId, outcome);
+        }
     });
 }

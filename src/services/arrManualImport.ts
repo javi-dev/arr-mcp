@@ -3,7 +3,8 @@ import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import type { ArrKind } from '../core/resolver.ts';
 import { arrItemId, awaitArrCommand, postArrCommand, renamedCount } from './arrCommands.ts';
-import { renameThroughTemporaryFormat } from './arrRename.ts';
+import { registerPendingArrCommand } from './arrCommandGuard.ts';
+import { startRenameThroughTemporaryFormat } from './arrRename.ts';
 import { readArrQueue } from './arrQueue.ts';
 import { usenetRerun } from './arrRecord.ts';
 import type {
@@ -13,7 +14,8 @@ import type {
     EpisodeRemapPlan,
     ImportCandidate,
     ImportMapping,
-    QueueItem
+    QueueItem,
+    SentWrite
 } from './types.ts';
 import { episodeCode } from '../core/labels.ts';
 
@@ -822,14 +824,19 @@ export async function planArrEpisodeRemap(
     return { moves: moves.map(({ display, from, to }) => ({ display, from, to })), emptied, rotation, chain };
 }
 
-/** Re-resolves rather than trusting the preview, for the same reason the
- *  download import does: the association may have moved on since. */
-export async function runArrEpisodeRemap(
+/**
+ * Runs the remap and posts its final `RenameFiles` command (including the
+ * first pass and format restoration of a rotated rename), returning a `wait`
+ * for that last command so the write harness can release the instance's lane
+ * before polling it (#30).
+ */
+export async function startArrEpisodeRemap(
     http: ServiceHttp,
     service: string,
     seriesId: string,
-    reassignments: EpisodeReassignment[]
-): Promise<EpisodeRemapOutcome> {
+    reassignments: EpisodeReassignment[],
+    owner: object = http
+): Promise<SentWrite<EpisodeRemapOutcome>> {
     const id = arrItemId(service, 'series', seriesId);
     const { moves } = await resolveEpisodeRemap(http, service, id, reassignments);
 
@@ -861,7 +868,8 @@ export async function runArrEpisodeRemap(
     const movedPaths = files.map(f => f.path).filter((p): p is string => typeof p === 'string');
     await verifyRemapLanded(http, service, id, moves);
 
-    return { remap, ...(await renameRemappedFiles(http, service, id, movedPaths)) };
+    const rename = await startRenameRemappedFiles(http, service, id, movedPaths, owner);
+    return { wait: async () => ({ remap, ...(await rename.wait()) }) };
 }
 
 /**
@@ -936,12 +944,13 @@ const seriesTypeOf = async (http: ServiceHttp, seriesId: number): Promise<string
  * changed and two passes; it is deliberately not done here, and the caller is
  * told which files are waiting on it.
  */
-async function renameRemappedFiles(
+async function startRenameRemappedFiles(
     http: ServiceHttp,
     service: string,
     seriesId: number,
-    movedPaths: string[]
-): Promise<{ renamed: number; blocked: { path: string; wants: string }[]; caughtInWindow?: string[] }> {
+    movedPaths: string[],
+    owner: object
+): Promise<SentWrite<{ renamed: number; blocked: { path: string; wants: string }[]; caughtInWindow?: string[] }>> {
     // Re-read for the ids Sonarr has just assigned, and ask it what it would
     // rename rather than deriving names from the format ourselves.
     const [after, pending] = await Promise.all([
@@ -970,17 +979,23 @@ async function renameRemappedFiles(
     // that costs and how it is bounded.
     if (mine.length > 0 && free.length === 0) {
         const ids = mine.map(r => r.episodeFileId).filter((id): id is number => typeof id === 'number');
-        const { renamed, caughtInWindow } = await renameThroughTemporaryFormat(
+        const sent = await startRenameThroughTemporaryFormat(
             http,
             service,
             seriesId,
             await seriesTypeOf(http, seriesId),
-            ids
+            ids,
+            owner
         );
-        return { renamed, blocked: [], caughtInWindow };
+        return {
+            wait: async () => {
+                const { renamed, caughtInWindow } = await sent.wait();
+                return { renamed, blocked: [], caughtInWindow };
+            }
+        };
     }
 
-    if (free.length === 0) return { renamed: 0, blocked: [] };
+    if (free.length === 0) return { wait: async () => ({ renamed: 0, blocked: [] }) };
 
     const blocked = mine.filter(isBlocked).map(r => ({
         path: fenceText(r.existingPath ?? '', { service, field: 'path' }),
@@ -992,30 +1007,52 @@ async function renameRemappedFiles(
         seriesId,
         files: free.map(r => r.episodeFileId)
     });
-    const settled = await awaitArrCommand(http, service, rename.commandId);
-    // A failed or aborted command carries no count, which below would read
-    // as every file renamed. Nothing it says can be trusted, so it fails here.
-    if (settled.status !== 'completed') {
-        throw new ServiceError('UpstreamError', service, `${service} reassigned the files but its RenameFiles command ended ${settled.status}`, {
-            remedy: `The reassignment is applied and correct; only the filenames are behind. ${service} reported: ${fenceText(settled.message ?? '', { service, field: 'message' }) || 'nothing'}. Check its log, then run action: "rename" on the series to retry.`
-        });
-    }
-    const count = renamedCount(settled.message);
+    const guard = registerPendingArrCommand(owner, http, {
+        service,
+        kind: 'series',
+        itemId: String(seriesId),
+        commandName: 'RenameFiles',
+        commandId: rename.commandId
+    });
 
-    // `completed` is not the signal: the count is. A build that stops
-    // sending the message reports undefined, which is not zero: the files it
-    // was asked about are reported as renamed rather than silently written
-    // off, since Sonarr accepted the command and said nothing was wrong.
-    if (count !== undefined && count < free.length) {
-        throw new ServiceError(
-            'UpstreamError',
-            service,
-            `${service} reassigned the files but renamed only ${count} of ${free.length}`,
-            {
-                remedy: `The reassignment is applied and correct; only the filenames are behind. ${service} reported: ${fenceText(settled.message ?? '', { service, field: 'message' }) || 'nothing'}. Check its log for the file it would not rename, then run action: "rename" on the series to retry.`
+    return {
+        wait: async () => {
+            let settled: Awaited<ReturnType<typeof awaitArrCommand>>;
+            try {
+                settled = await awaitArrCommand(http, service, rename.commandId);
+            } catch (err) {
+                guard.markUnsettled();
+                throw err;
             }
-        );
-    }
+            try {
+                // A failed or aborted command carries no count, which below would read
+                // as every file renamed. Nothing it says can be trusted, so it fails here.
+                if (settled.status !== 'completed') {
+                    throw new ServiceError('UpstreamError', service, `${service} reassigned the files but its RenameFiles command ended ${settled.status}`, {
+                        remedy: `The reassignment is applied and correct; only the filenames are behind. ${service} reported: ${fenceText(settled.message ?? '', { service, field: 'message' }) || 'nothing'}. Check its log, then run action: "rename" on the series to retry.`
+                    });
+                }
+                const count = renamedCount(settled.message);
 
-    return { renamed: count ?? free.length, blocked };
+                // `completed` is not the signal: the count is. A build that stops
+                // sending the message reports undefined, which is not zero: the files it
+                // was asked about are reported as renamed rather than silently written
+                // off, since Sonarr accepted the command and said nothing was wrong.
+                if (count !== undefined && count < free.length) {
+                    throw new ServiceError(
+                        'UpstreamError',
+                        service,
+                        `${service} reassigned the files but renamed only ${count} of ${free.length}`,
+                        {
+                            remedy: `The reassignment is applied and correct; only the filenames are behind. ${service} reported: ${fenceText(settled.message ?? '', { service, field: 'message' }) || 'nothing'}. Check its log for the file it would not rename, then run action: "rename" on the series to retry.`
+                        }
+                    );
+                }
+
+                return { renamed: count ?? free.length, blocked };
+            } finally {
+                guard.markSettled();
+            }
+        }
+    };
 }
