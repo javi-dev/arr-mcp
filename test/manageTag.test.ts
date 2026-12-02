@@ -417,7 +417,8 @@ describe('manage_tag rename', () => {
         const noop = await h.call({ service: 'lidarr', action: 'rename', id: 8, new_label: 'music-new' });
         expect(noop.structuredContent.noop).toBe(true);
 
-        // Legacy Lidarr label outside ^[a-z0-9-]+$ requires destructive permission and gets a qualified reversibility note.
+        // Legacy Lidarr label outside ^[a-z0-9-]+$ escalates to destructive tier via the write harness:
+        // dry_run stays ungated (reporting tier: destructive and permission.allowed: false), while live calls refuse without destructive permission.
         const legacyMock = mockArr({
             apiRoot: '/api/v1',
             details: [{ id: 9, label: 'chamber music', artistIds: [] }]
@@ -426,11 +427,24 @@ describe('manage_tag rename', () => {
             adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)],
             permissions: { lidarr: tiered(true, false) }
         });
+        const legacyDry = await hLegacySafeOnly.call({
+            service: 'lidarr',
+            action: 'rename',
+            id: 9,
+            new_label: 'chamber-music',
+            dry_run: true
+        });
+        expect(legacyDry.structuredContent.applied).toBe(false);
+        expect(legacyDry.structuredContent.dry_run).toBe(true);
+        expect(legacyDry.structuredContent.tier).toBe('destructive');
+        expect(legacyDry.structuredContent.permission.allowed).toBe(false);
+        expect(legacyDry.structuredContent.effects.join(' ')).toContain('may not be restorable');
+
         await expect(
             hLegacySafeOnly.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' })
         ).rejects.toMatchObject({
             kind: 'PermissionDenied',
-            detail: expect.stringMatching(/destructive permission/)
+            detail: expect.stringMatching(/destructive write manage_tag/)
         });
         expect(legacyMock.sent.filter(r => r.method === 'PUT')).toEqual([]);
 
@@ -439,10 +453,21 @@ describe('manage_tag rename', () => {
             permissions: { lidarr: tiered(true, true) }
         });
         const legacyPreview = await hLegacy.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' });
+        expect(legacyPreview.structuredContent.tier).toBe('destructive');
+        expect(legacyPreview.structuredContent.permission.allowed).toBe(true);
         const legacyEffects = legacyPreview.structuredContent.effects.join(' ');
         expect(legacyEffects).toContain('may not be restorable');
         expect(legacyEffects).toContain('manage_tag cannot set it');
         expect(legacyEffects).not.toContain('Reversible by renaming');
+        const legacyApplied = await hLegacy.call({
+            service: 'lidarr',
+            action: 'rename',
+            id: 9,
+            new_label: 'chamber-music',
+            confirm: legacyPreview.structuredContent.confirm_token
+        });
+        expect(legacyApplied.structuredContent.applied).toBe(true);
+        expect(legacyApplied.structuredContent.tier).toBe('destructive');
 
         // Uncertain rename response (unreadable 200) clears both adapter libraryCache and merged library cache.
         const uncRenameMock = mockArr({

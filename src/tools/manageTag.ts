@@ -3,7 +3,6 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import { fenceText } from '../core/fence.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { checkPermission, type PermissionSource } from '../core/permissions.ts';
 import {
     assertValidTagLabel,
     createArrTagsInOrder,
@@ -31,8 +30,9 @@ import { registerWriteTool, type WriteContext, type WritePlan } from './write.ts
  * - `rename` is safe for labels matching `^[a-z0-9-]+$`: updates the label on an
  *   existing tag id while keeping all referencing items and rules attached, and
  *   is reversible by renaming it back. Renaming a legacy label outside
- *   `^[a-z0-9-]+$` additionally requires `destructive` permission in `planRename`
- *   because restoring the original label may not be possible.
+ *   `^[a-z0-9-]+$` escalates the plan's tier to `destructive` so the harness
+ *   enforces `destructive` permission (while keeping `dry_run` ungated) and
+ *   records the escalated tier in the token and audit log.
  * - `delete` is destructive: permanently removes the tag id (recreating the same
  *   label allocates a new id). Upstream `TagService.Delete` refuses tags still
  *   in use with HTTP 409, so `plan` refuses whenever `/tag/detail` reports
@@ -238,7 +238,6 @@ async function planCreate(
 
 async function planRename(
     adapter: TagManageable,
-    permissions: PermissionSource,
     args: { id?: number | undefined; label?: string | undefined; labels?: string[] | undefined; new_label?: string | undefined }
 ): Promise<WritePlan<RenameBound>> {
     if (args.labels !== undefined) {
@@ -282,17 +281,6 @@ async function planRename(
     }
 
     const legacyLabel = !isValidTagLabel(existing.label);
-    if (legacyLabel) {
-        const verdict = checkPermission(permissions, adapter.id, 'destructive');
-        if (!verdict.allowed) {
-            throw new ServiceError(
-                'PermissionDenied',
-                adapter.id,
-                `${verdict.reason} (renaming legacy tag #${existing.id} ${existing.display} outside ^[a-z0-9-]+$ may be irreversible and requires destructive permission on ${adapter.id})`,
-                { remedy: verdict.remedy }
-            );
-        }
-    }
 
     const usageLine =
         existing.usage.total === 0
@@ -305,6 +293,7 @@ async function planRename(
 
     return {
         target,
+        ...(legacyLabel ? { tier: 'destructive' as const } : {}),
         summary: `Rename tag ${existing.display} (id ${existing.id}) to "${args.new_label}" on ${adapter.id}.`,
         effects: [
             `Renames tag #${existing.id} from ${existing.display} to "${args.new_label}" on ${adapter.id}.`,
@@ -394,7 +383,7 @@ export function registerManageTag(
 
         async plan(args, adapter): Promise<WritePlan<ManageTagBound>> {
             if (args.action === 'create') return planCreate(adapter, args);
-            if (args.action === 'rename') return planRename(adapter, context.permissions, args);
+            if (args.action === 'rename') return planRename(adapter, args);
             return planDelete(adapter, args);
         },
 
