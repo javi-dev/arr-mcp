@@ -251,6 +251,23 @@ describe('manage_tag create', () => {
         expect(err?.detail).toMatch(/^created .*keep.* \(id 1\), then failed creating tag "broken-tag": HTTP 400/);
         expect(err?.detail).not.toContain('radarr upstream error:');
         expect(h.invalidate).toHaveBeenCalledTimes(1);
+
+        // Unreadable 2xx on 2nd POST /tag preserves ambiguity and directs caller to get_instance_options.
+        const mAmb = mockArr({
+            tags: [],
+            details: [],
+            createResponse: (label, id) =>
+                label === 'second-tag' ? new Response('not-json', { status: 201 }) : jsonResponse({ id, label }, 201)
+        });
+        const hAmb = harness({ adapters: [new RadarrAdapter(keyed(7878), mAmb.impl)] });
+        await expect(
+            apply(hAmb, { service: 'radarr', action: 'create', labels: ['first-tag', 'second-tag'] })
+        ).rejects.toMatchObject({
+            ambiguous: true,
+            detail: expect.stringMatching(/^created .*first-tag.* \(id 1\), then creating tag "second-tag" ended with an uncertain outcome/),
+            remedy: expect.stringContaining('get_instance_options')
+        });
+        expect(hAmb.invalidate).toHaveBeenCalledTimes(1);
     });
 
     it('fails cleanly when POST /tag returns no valid positive id', async () => {
@@ -386,7 +403,8 @@ describe('manage_tag rename', () => {
         const hLegacy = harness({ adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)] });
         const legacyPreview = await hLegacy.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' });
         const legacyEffects = legacyPreview.structuredContent.effects.join(' ');
-        expect(legacyEffects).toContain('manage_tag cannot rename it back');
+        expect(legacyEffects).toContain('may not be restorable');
+        expect(legacyEffects).toContain('manage_tag cannot set it');
         expect(legacyEffects).not.toContain('Reversible by renaming');
     });
 

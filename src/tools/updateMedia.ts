@@ -4,8 +4,8 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import type { NextStep } from '../core/nextStep.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { assertNoPendingArrCommand, isAmbiguousTransportError } from '../services/arrCommandGuard.ts';
-import { assertValidTagLabel, createArrTagsInOrder } from '../services/arrTags.ts';
+import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
+import { assertValidTagLabel, createArrTagsInOrder, isUncertainArrWriteError } from '../services/arrTags.ts';
 import { ArrUpdateReadbackError } from '../services/arrUpdate.ts';
 import {
     hasArtistMonitor,
@@ -671,7 +671,7 @@ export function registerUpdateMedia(
                 );
                 const expectedTargetLabels: Array<[number, string]> = [
                     ...(a.resolvedTagLabels ?? []),
-                    ...createdTags.map((t): [number, string] => [t.id, t.label])
+                    ...createdTags.map((t, idx): [number, string] => [t.id, a.createTags?.[idx] ?? t.label])
                 ];
                 const tagDefsChanged =
                     currentDefsChanged ||
@@ -734,7 +734,7 @@ export function registerUpdateMedia(
                 const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
                 const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
                 const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
-                const uncertain = isAmbiguousTransportError(err);
+                const uncertain = isUncertainArrWriteError(err);
                 throw new ServiceError(
                     kind,
                     adapter.id,

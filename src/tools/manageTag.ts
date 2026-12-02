@@ -277,7 +277,7 @@ async function planRename(
 
     const reversibilityLine = isValidTagLabel(existing.label)
         ? `Reversible by renaming tag #${existing.id} back to ${existing.display}.`
-        : `Note: the current label ${existing.display} does not match ^[a-z0-9-]+$, so manage_tag cannot rename it back; restoring the original label later requires the service UI.`;
+        : `Note: the current label ${existing.display} does not match ^[a-z0-9-]+$, so it may not be restorable after the rename (manage_tag cannot set it, and current service versions may reject it too).`;
 
     return {
         target,

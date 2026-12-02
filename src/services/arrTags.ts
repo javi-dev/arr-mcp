@@ -2,6 +2,7 @@ import { ServiceError } from '../core/errors.ts';
 import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import { shownValue } from '../core/pastedUrl.ts';
+import { isAmbiguousTransportError } from './arrCommandGuard.ts';
 import type { components as LidarrSchemas } from './generated/lidarr.ts';
 import type { components as RadarrSchemas } from './generated/radarr.ts';
 import type { components as SonarrSchemas } from './generated/sonarr.ts';
@@ -168,7 +169,8 @@ export async function createArrTag(http: ServiceHttp, service: string, label: st
     const created = await http.post<RawTag>(`${http.apiRoot}/tag`, { label });
     if (typeof created?.id !== 'number' || !Number.isInteger(created.id) || created.id <= 0) {
         throw new ServiceError('UpstreamError', service, `${service} returned no id for the created tag "${label}"`, {
-            remedy: 'It may still have been created. Check get_instance_options before trying again.'
+            remedy: 'It may still have been created. Check get_instance_options before trying again.',
+            ambiguous: true
         });
     }
     const actualLabel = typeof created.label === 'string' && created.label !== '' ? created.label : label;
@@ -180,8 +182,19 @@ export async function createArrTag(http: ServiceHttp, service: string, label: st
 }
 
 /**
- * Creates tags sequentially, preserving `ServiceError.kind`, `detail`, `status`
- * and `cause` if a later tag fails while naming every tag already created.
+ * True when an error from a mutating *arr request leaves the remote outcome
+ * uncertain (transport timeout/drop, unreadable 2xx body, or gateway 502/503/504).
+ */
+export function isUncertainArrWriteError(err: unknown): boolean {
+    return (
+        isAmbiguousTransportError(err) ||
+        (err instanceof ServiceError && (err.ambiguous === true || err.status === 503))
+    );
+}
+
+/**
+ * Creates tags sequentially, preserving `ServiceError.kind`, `detail`, `status`,
+ * `ambiguous` and `cause` if a later tag fails while naming every tag already created.
  */
 export async function createArrTagsInOrder(
     adapter: TagManageCapable & { readonly id: string },
@@ -197,11 +210,22 @@ export async function createArrTagsInOrder(
             const done = created.map(t => `${t.display} (id ${t.id})`).join(', ');
             const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
             const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
-            throw new ServiceError(kind, adapter.id, `created ${done}, then failed creating tag "${label}": ${detail}`, {
-                remedy: partialRemedy,
-                ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
-                cause: err
-            });
+            const uncertain = isUncertainArrWriteError(err);
+            throw new ServiceError(
+                kind,
+                adapter.id,
+                uncertain
+                    ? `created ${done}, then creating tag "${label}" ended with an uncertain outcome: ${detail}`
+                    : `created ${done}, then failed creating tag "${label}": ${detail}`,
+                {
+                    remedy: uncertain
+                        ? `Tag "${label}" may still have been created; check get_instance_options before retrying. ${partialRemedy}`
+                        : partialRemedy,
+                    ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                    ...(uncertain ? { ambiguous: true } : {}),
+                    cause: err
+                }
+            );
         }
     }
     return created;

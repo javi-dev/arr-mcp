@@ -465,6 +465,8 @@ describe('update_media create_missing_tags', () => {
         failCreateOn?: string;
         failEditorPut?: boolean;
         failReadbackAfterPut?: boolean;
+        failReverifyTags?: boolean;
+        createResponse?: (label: string, nextId: number) => { row: { id: number; label: string }; res: Response };
         editorResponse?: () => Response;
         onTagCreated?: () => void;
     } = {}) {
@@ -480,6 +482,7 @@ describe('update_media create_missing_tags', () => {
         const tags = (opts.initialTags ?? TAGS).map(t => ({ ...t }));
         let nextId = Math.max(0, ...tags.map(t => t.id)) + 1;
         let putSucceeded = false;
+        let createdAnyTag = false;
         const sent: { path: string; method: string; body: Record<string, unknown> | undefined }[] = [];
 
         const impl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -490,11 +493,23 @@ describe('update_media create_missing_tags', () => {
 
             if (url.pathname === `${apiRoot}/command` && method === 'GET') return jsonResponse([]);
             if (url.pathname === `${apiRoot}/qualityprofile` && method === 'GET') return jsonResponse(PROFILES);
-            if (url.pathname === `${apiRoot}/tag` && method === 'GET') return jsonResponse(tags);
+            if (url.pathname === `${apiRoot}/tag` && method === 'GET') {
+                if (createdAnyTag && opts.failReverifyTags) {
+                    return jsonResponse({ message: 'reverify tag list failed' }, 500);
+                }
+                return jsonResponse(tags);
+            }
             if (url.pathname === `${apiRoot}/tag` && method === 'POST') {
                 const label = String(body?.['label'] ?? '');
                 if (opts.failCreateOn !== undefined && label === opts.failCreateOn) {
                     return jsonResponse([{ propertyName: 'Label', errorMessage: 'Tag creation rejected' }], 400);
+                }
+                createdAnyTag = true;
+                if (opts.createResponse !== undefined) {
+                    const { row, res } = opts.createResponse(label, nextId++);
+                    tags.push(row);
+                    opts.onTagCreated?.();
+                    return res;
                 }
                 const created = { id: nextId++, label };
                 tags.push(created);
@@ -760,20 +775,53 @@ describe('update_media create_missing_tags', () => {
         expect(tagDefRace.sent.filter(r => r.method === 'PUT')).toEqual([]);
         expect(hTagDefRace.invalidate).toHaveBeenCalledTimes(1);
 
-        // Uncertain transport failure (504) on PUT /editor after POST /tag -> marks ambiguous and warns before retrying.
-        const timeoutPut = tagWritableStack({
-            editorResponse: () => jsonResponse({ message: 'gateway timeout' }, 504)
+        // Newly created tag renamed concurrently before POST /tag response is serialized -> aborted against requested label.
+        const postRenameRace = tagWritableStack({
+            createResponse: (_label, id) => {
+                const row = { id, label: 'exclude' };
+                return { row, res: jsonResponse(row, 201) };
+            }
         });
-        const hTimeoutPut = harness({ adapters: [new RadarrAdapter(keyed(7878), timeoutPut.impl)] });
+        const hPostRenameRace = harness({ adapters: [new RadarrAdapter(keyed(7878), postRenameRace.impl)] });
         await expect(
-            apply(hTimeoutPut, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+            apply(hPostRenameRace, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
         ).rejects.toMatchObject({
-            ambiguous: true,
-            status: 504,
-            detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), then updating radarr:15 ended with an uncertain outcome/),
-            remedy: expect.stringContaining('Check get_media_details before retrying')
+            kind: 'InvalidRequest',
+            detail: expect.stringMatching(/one or more referenced tags were renamed or deleted on radarr/),
+            remedy: expect.stringContaining('Preview update_media again')
         });
-        expect(hTimeoutPut.invalidate).toHaveBeenCalledTimes(1);
+        expect(postRenameRace.sent.filter(r => r.method === 'PUT')).toEqual([]);
+        expect(hPostRenameRace.invalidate).toHaveBeenCalledTimes(1);
+
+        // Re-verify GET fails after POST /tag -> aborts before PUT, keeps status, and reports item untouched.
+        const reverifyFail = tagWritableStack({ failReverifyTags: true });
+        const hReverifyFail = harness({ adapters: [new RadarrAdapter(keyed(7878), reverifyFail.impl)] });
+        await expect(
+            apply(hReverifyFail, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+        ).rejects.toMatchObject({
+            status: 500,
+            detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), then failed re-verifying radarr:15 before updating/),
+            remedy: expect.stringContaining('item itself was not updated')
+        });
+        expect(reverifyFail.sent.filter(r => r.method === 'PUT')).toEqual([]);
+        expect(hReverifyFail.invalidate).toHaveBeenCalledTimes(1);
+
+        // Uncertain transport failures (504 and 503) on PUT /editor after POST /tag -> mark ambiguous and warn before retrying.
+        for (const status of [504, 503] as const) {
+            const timeoutPut = tagWritableStack({
+                editorResponse: () => jsonResponse({ message: 'upstream unavailable' }, status)
+            });
+            const hTimeoutPut = harness({ adapters: [new RadarrAdapter(keyed(7878), timeoutPut.impl)] });
+            await expect(
+                apply(hTimeoutPut, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+            ).rejects.toMatchObject({
+                ambiguous: true,
+                status,
+                detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), then updating radarr:15 ended with an uncertain outcome/),
+                remedy: expect.stringContaining('Check get_media_details before retrying')
+            });
+            expect(hTimeoutPut.invalidate).toHaveBeenCalledTimes(1);
+        }
 
         // Numeric request "1" resolves tag id 1 even when another tag has label "1".
         const numStack = tagWritableStack({
