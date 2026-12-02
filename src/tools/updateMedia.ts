@@ -401,9 +401,20 @@ export function registerUpdateMedia(
                     const existingById = new Map<number, Tag>();
                     const missingSeen = new Set<string>();
                     for (const requested of tags) {
-                        const exact = knownTags.filter(
-                            t => String(t.id) === requested || t.label.toLowerCase() === requested.toLowerCase()
-                        );
+                        if (/^\d+$/.test(requested)) {
+                            const byId = knownTags.find(t => String(t.id) === requested);
+                            if (byId !== undefined) {
+                                existingById.set(byId.id, byId);
+                                continue;
+                            }
+                            throw new ServiceError('NotFound', adapter.id, `no tag on ${adapter.id} has id "${requested}"`, {
+                                remedy:
+                                    knownTags.length === 0
+                                        ? 'Numeric values in update_media tags match tag ids. Use manage_tag to create a numeric label, or pass a tag label matching ^[a-z0-9-]+$.'
+                                        : `Numeric values in update_media tags match tag ids. Available: ${knownTags.map(t => `${t.display} (id ${t.id})`).join('; ')}. Use manage_tag to create a numeric label.`
+                            });
+                        }
+                        const exact = knownTags.filter(t => t.label.toLowerCase() === requested.toLowerCase());
                         if (exact.length === 1) {
                             const tag = exact[0]!;
                             existingById.set(tag.id, tag);
@@ -412,14 +423,6 @@ export function registerUpdateMedia(
                         if (exact.length > 1) {
                             throw new ServiceError('InvalidRequest', adapter.id, `"${shownValue(requested)}" matches more than one tag on ${adapter.id}`, {
                                 remedy: `Be exact. It matches: ${exact.map(t => `${t.display} (id ${t.id})`).join('; ')}. Naming the id is unambiguous.`
-                            });
-                        }
-                        if (/^\d+$/.test(requested)) {
-                            throw new ServiceError('NotFound', adapter.id, `no tag on ${adapter.id} has id "${requested}"`, {
-                                remedy:
-                                    knownTags.length === 0
-                                        ? 'Numeric values in update_media tags match tag ids. Use manage_tag to create a numeric label, or pass a tag label matching ^[a-z0-9-]+$.'
-                                        : `Numeric values in update_media tags match tag ids. Available: ${knownTags.map(t => `${t.display} (id ${t.id})`).join('; ')}. Use manage_tag to create a numeric label.`
                             });
                         }
                         assertValidTagLabel(adapter.id, requested);
@@ -543,6 +546,9 @@ export function registerUpdateMedia(
                 };
             }
 
+            const currentTagIds = tagsChanged ? [...new Set(current.tagIds)].sort((a, b) => a - b) : undefined;
+            const knownLabelById = tagsChanged ? new Map(knownTags.map(t => [t.id, t.label])) : undefined;
+
             return {
                 target,
                 summary:
@@ -563,7 +569,13 @@ export function registerUpdateMedia(
                     ...(series_type === undefined ? {} : { seriesType: series_type }),
                     ...(newItemsChanged ? { monitorNewItems: monitor_new_items } : {}),
                     ...(tagIds === undefined ? {} : { tagIds }),
-                    ...(tagsChanged ? { currentTagIds: [...new Set(current.tagIds)].sort((a, b) => a - b) } : {}),
+                    ...(currentTagIds === undefined
+                        ? {}
+                        : {
+                              currentTagIds,
+                              currentTagLabels: currentTagIds.map(tagId => [tagId, knownLabelById?.get(tagId) ?? null]),
+                              resolvedTagLabels: (resolvedTags ?? []).map(t => [t.id, t.label])
+                          }),
                     ...(tagsToCreate.length === 0 ? {} : { createTags: tagsToCreate }),
                     ...(metadataProfile === undefined || metadataProfile.id === current.metadataProfileId
                         ? {}
@@ -606,6 +618,7 @@ export function registerUpdateMedia(
                 seriesType?: string;
                 monitorNewItems?: ArtistMonitorNewItems;
                 tagIds?: number[];
+                currentTagIds?: number[];
                 createTags?: string[];
                 metadataProfileId?: number;
             };
@@ -634,6 +647,28 @@ export function registerUpdateMedia(
             // guaranteed the one that was previewed.
             let state;
             try {
+                // After creating tags, re-verify the item's tag set before
+                // writing so a concurrent external tag edit during `POST /tag`
+                // is not silently overwritten by `applyTags: "replace"`.
+                if (createdTags.length > 0 && a.currentTagIds !== undefined) {
+                    const fresh = await adapter.readForUpdate(id);
+                    const freshTagIds = [...new Set(fresh.tagIds)].sort((x, y) => x - y);
+                    if (
+                        freshTagIds.length !== a.currentTagIds.length ||
+                        freshTagIds.some((tagId, idx) => tagId !== a.currentTagIds![idx])
+                    ) {
+                        context.library.invalidate();
+                        const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
+                        throw new ServiceError(
+                            'InvalidRequest',
+                            adapter.id,
+                            `created ${done}, but ${adapter.id}:${id}'s tags changed before the update could be applied`,
+                            {
+                                remedy: 'The newly created tags remain on the service. Preview update_media again to avoid overwriting concurrent tag changes.'
+                            }
+                        );
+                    }
+                }
                 state = await adapter.updateMedia(id, {
                     ...(a.qualityProfileId === undefined ? {} : { qualityProfileId: a.qualityProfileId }),
                     ...(a.rootFolderPath === undefined ? {} : { rootFolderPath: a.rootFolderPath }),
@@ -646,6 +681,9 @@ export function registerUpdateMedia(
                     moveFiles: a.moveFiles ?? false
                 });
             } catch (err) {
+                if (err instanceof ServiceError && err.kind === 'InvalidRequest' && err.detail.includes('tags changed before the update')) {
+                    throw err;
+                }
                 if (err instanceof ArrUpdateReadbackError) {
                     context.library.invalidate();
                     if (createdTags.length === 0) throw err;

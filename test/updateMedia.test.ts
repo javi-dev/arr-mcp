@@ -465,6 +465,8 @@ describe('update_media create_missing_tags', () => {
         failCreateOn?: string;
         failEditorPut?: boolean;
         failReadbackAfterPut?: boolean;
+        editorResponse?: () => Response;
+        onTagCreated?: () => void;
     } = {}) {
         const resource = opts.resource ?? 'movie';
         const apiRoot = resource === 'artist' ? '/api/v1' : '/api/v3';
@@ -487,6 +489,7 @@ describe('update_media create_missing_tags', () => {
             sent.push({ path: url.pathname, method, body });
 
             if (url.pathname === `${apiRoot}/command` && method === 'GET') return jsonResponse([]);
+            if (url.pathname === `${apiRoot}/qualityprofile` && method === 'GET') return jsonResponse(PROFILES);
             if (url.pathname === `${apiRoot}/tag` && method === 'GET') return jsonResponse(tags);
             if (url.pathname === `${apiRoot}/tag` && method === 'POST') {
                 const label = String(body?.['label'] ?? '');
@@ -495,12 +498,14 @@ describe('update_media create_missing_tags', () => {
                 }
                 const created = { id: nextId++, label };
                 tags.push(created);
+                opts.onTagCreated?.();
                 return jsonResponse(created, apiRoot === '/api/v3' ? 201 : 200);
             }
             if (url.pathname === `${apiRoot}/${resource}/editor` && method === 'PUT') {
                 if (opts.failEditorPut) return jsonResponse({ message: 'editor failed' }, 500);
                 putSucceeded = true;
                 if (Array.isArray(body?.['tags'])) current.tags = body['tags'];
+                if (opts.editorResponse !== undefined) return opts.editorResponse();
                 return jsonResponse(resource === 'artist' ? [current] : []);
             }
             if (url.pathname === `${apiRoot}/${resource}/${String(current.id)}` && method === 'GET') {
@@ -703,5 +708,89 @@ describe('update_media create_missing_tags', () => {
             remedy: expect.stringContaining('Check get_media_details before retrying')
         });
         expect(hReadback.invalidate).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects confirmation when a tag is renamed before confirm, aborts on concurrent tag mutation during POST /tag, and resolves numeric ids ahead of numeric labels', async () => {
+        // Tag #1 renamed from "4k" to "exclude" between preview and confirm -> stale token refused.
+        const renameStack = tagWritableStack({ current: { ...MOVIE, tags: [] }, initialTags: [{ id: 1, label: '4k' }] });
+        const hRename = harness({ adapters: [new RadarrAdapter(keyed(7878), renameStack.impl)] });
+        const renamePreview = await hRename.call({ service: 'radarr', id: '15', tags: ['1'], create_missing_tags: true });
+        renameStack.tags[0]!.label = 'exclude';
+        const staleRename = await hRename.call({
+            service: 'radarr',
+            id: '15',
+            tags: ['1'],
+            create_missing_tags: true,
+            confirm: renamePreview.structuredContent.confirm_token
+        });
+        expect(staleRename.structuredContent.applied).toBe(false);
+        expect(renameStack.sent.filter(r => r.method !== 'GET')).toEqual([]);
+
+        // External client adds tag #2 while POST /tag is running -> aborts before PUT /editor.
+        const raceStack = tagWritableStack({
+            onTagCreated: () => {
+                raceStack.current.tags = [1, 2];
+            }
+        });
+        const hRace = harness({ adapters: [new RadarrAdapter(keyed(7878), raceStack.impl)] });
+        await expect(
+            apply(hRace, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+        ).rejects.toMatchObject({
+            kind: 'InvalidRequest',
+            detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), but radarr:15's tags changed before the update could be applied/),
+            remedy: expect.stringContaining('Preview update_media again')
+        });
+        expect(raceStack.sent.filter(r => r.method === 'PUT')).toEqual([]);
+        expect(hRace.invalidate).toHaveBeenCalledTimes(1);
+
+        // Numeric request "1" resolves tag id 1 even when another tag has label "1".
+        const numStack = tagWritableStack({
+            current: { ...MOVIE, tags: [] },
+            initialTags: [
+                { id: 1, label: 'keep' },
+                { id: 2, label: '1' }
+            ]
+        });
+        const hNum = harness({ adapters: [new RadarrAdapter(keyed(7878), numStack.impl)] });
+        const numRes = await apply(hNum, { service: 'radarr', id: '15', tags: ['1'], create_missing_tags: true });
+        expect(numRes.structuredContent.applied).toBe(true);
+        expect(numStack.sent.find(r => r.method === 'PUT')?.body).toMatchObject({ tags: [1], applyTags: 'replace' });
+    });
+
+    it('handles plain Radarr readback failures and Lidarr unreadable 2xx / empty-list readback fallbacks', async () => {
+        // Plain Radarr profile update (no tags created) where GET readback fails after accepted PUT.
+        const plainReadback = tagWritableStack({ failReadbackAfterPut: true });
+        const hPlain = harness({ adapters: [new RadarrAdapter(keyed(7878), plainReadback.impl)] });
+        await expect(
+            apply(hPlain, { service: 'radarr', id: '15', quality_profile: 'Ultra-HD' })
+        ).rejects.toMatchObject({
+            detail: expect.stringMatching(/radarr accepted the update to movie #15, but reading it back failed/),
+            remedy: expect.stringContaining('Check get_media_details before retrying')
+        });
+        expect(hPlain.invalidate).toHaveBeenCalledTimes(1);
+
+        // Lidarr editor returns 202 with non-JSON body, then GET fallback succeeds.
+        const lidarrUnreadableOk = tagWritableStack({
+            resource: 'artist',
+            editorResponse: () => new Response('accepted', { status: 202 })
+        });
+        const hLidarrOk = harness({ adapters: [new LidarrAdapter(keyed(8686), lidarrUnreadableOk.impl)] });
+        const okRes = await apply(hLidarrOk, { service: 'lidarr', id: '21', tags: ['flac-only'], create_missing_tags: true });
+        expect(okRes.structuredContent.applied).toBe(true);
+
+        // Lidarr editor returns empty list (or unreadable 202) and GET fallback fails -> accepted-update readback error.
+        const lidarrFallbackFail = tagWritableStack({
+            resource: 'artist',
+            editorResponse: () => jsonResponse([], 202),
+            failReadbackAfterPut: true
+        });
+        const hLidarrFail = harness({ adapters: [new LidarrAdapter(keyed(8686), lidarrFallbackFail.impl)] });
+        await expect(
+            apply(hLidarrFail, { service: 'lidarr', id: '21', monitored: false })
+        ).rejects.toMatchObject({
+            detail: expect.stringMatching(/lidarr accepted the update to artist #21, but reading it back failed/),
+            remedy: expect.stringContaining('Check get_media_details before retrying')
+        });
+        expect(hLidarrFail.invalidate).toHaveBeenCalledTimes(1);
     });
 });

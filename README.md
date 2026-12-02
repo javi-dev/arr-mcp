@@ -226,7 +226,7 @@ stack and everything that is trimmed.
 
 | | |
 | --- | --- |
-| **[Tools](docs/tools.md)** | All fifty-four, what each answers, and the fields whose meaning is not obvious |
+| **[Tools](docs/tools.md)** | All fifty-five, what each answers, and the fields whose meaning is not obvious |
 | **[Writes](docs/writes.md)** | Turning them on, the two tiers, and the preview-and-confirm handshake |
 | **[Configuration](docs/configuration.md)** | `config.yaml`, the ten services that take a list, the media server's `default_user`, running two media servers side by side |
 | **[Config UI](docs/config-ui.md)** | The six pages, and what each does that is not obvious |

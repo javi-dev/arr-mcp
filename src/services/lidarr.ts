@@ -928,20 +928,30 @@ export class LidarrAdapter
      */
     async updateMedia(id: string, opts: MediaUpdateOptions): Promise<MediaUpdateState> {
         const artistId = this.numericId('artist', id);
-        const updated = await this.http.put<RawArtist[]>('/api/v1/artist/editor', {
-            artistIds: [artistId],
-            ...(opts.monitored === undefined ? {} : { monitored: opts.monitored }),
-            ...(opts.qualityProfileId === undefined ? {} : { qualityProfileId: opts.qualityProfileId }),
-            ...(opts.metadataProfileId === undefined ? {} : { metadataProfileId: opts.metadataProfileId }),
-            ...(opts.rootFolderPath === undefined ? {} : { rootFolderPath: opts.rootFolderPath }),
-            ...(opts.tagIds === undefined ? {} : { tags: opts.tagIds, applyTags: 'replace' }),
-            // Only ever true beside a new root folder, as on Radarr and Sonarr.
-            moveFiles: opts.rootFolderPath !== undefined && opts.moveFiles
-        });
+        let updated: RawArtist[] | undefined;
+        try {
+            updated = await this.http.put<RawArtist[]>('/api/v1/artist/editor', {
+                artistIds: [artistId],
+                ...(opts.monitored === undefined ? {} : { monitored: opts.monitored }),
+                ...(opts.qualityProfileId === undefined ? {} : { qualityProfileId: opts.qualityProfileId }),
+                ...(opts.metadataProfileId === undefined ? {} : { metadataProfileId: opts.metadataProfileId }),
+                ...(opts.rootFolderPath === undefined ? {} : { rootFolderPath: opts.rootFolderPath }),
+                ...(opts.tagIds === undefined ? {} : { tags: opts.tagIds, applyTags: 'replace' }),
+                // Only ever true beside a new root folder, as on Radarr and Sonarr.
+                moveFiles: opts.rootFolderPath !== undefined && opts.moveFiles
+            });
+        } catch (err) {
+            if (err instanceof ServiceError && err.status !== undefined && err.status >= 200 && err.status < 300) {
+                updated = undefined;
+            } else {
+                throw err;
+            }
+        }
         this.libraryCache.clear();
 
         // The editor answers with the artists it updated. A build that answers
-        // something else is read back rather than reported as every field cleared.
+        // something else (or an empty/unreadable 2xx body) is read back rather
+        // than reported as failed or cleared.
         const row = Array.isArray(updated) ? updated.find(a => a.id === artistId) : undefined;
         if (row !== undefined) return this.#updateState(row);
         try {
