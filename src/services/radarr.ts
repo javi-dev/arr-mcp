@@ -374,15 +374,24 @@ export class RadarrAdapter
         ) {
             try {
                 const fetched = await this.http.get<RawMovieFile>(`/api/v3/moviefile/${embeddedFile.id}`);
+                const fetchedQualityName = fetched.quality?.quality?.name;
+                const hasFetchedQuality = typeof fetchedQualityName === 'string' && fetchedQualityName !== '';
+                const hasFetchedAudio = readAudioLanguages(fetched.mediaInfo ?? undefined) !== undefined;
+                const hasFetchedFormats = readCustomFormats(fetched.customFormats, this.id) !== undefined;
+                const hasFetchedScore = readCustomFormatScore(fetched.customFormatScore) !== undefined;
                 file = {
                     ...embeddedFile,
                     ...(typeof fetched.size === 'number' ? { size: fetched.size } : {}),
-                    ...(fetched.quality !== undefined && fetched.quality !== null ? { quality: fetched.quality } : {}),
-                    ...(fetched.mediaInfo !== undefined && fetched.mediaInfo !== null ? { mediaInfo: fetched.mediaInfo } : {}),
-                    ...(fetched.customFormats !== undefined && fetched.customFormats !== null
+                    ...(hasFetchedQuality && fetched.quality !== undefined && fetched.quality !== null
+                        ? { quality: fetched.quality }
+                        : {}),
+                    ...(hasFetchedAudio && fetched.mediaInfo !== undefined && fetched.mediaInfo !== null
+                        ? { mediaInfo: fetched.mediaInfo }
+                        : {}),
+                    ...(hasFetchedFormats && fetched.customFormats !== undefined && fetched.customFormats !== null
                         ? { customFormats: fetched.customFormats }
                         : {}),
-                    ...(fetched.customFormatScore !== undefined && fetched.customFormatScore !== null
+                    ...(hasFetchedScore && fetched.customFormatScore !== undefined && fetched.customFormatScore !== null
                         ? { customFormatScore: fetched.customFormatScore }
                         : {})
                 };

@@ -1562,6 +1562,68 @@ describe('grimmory request bodies', () => {
     });
 });
 
+describe('uncaptured custom-format response fields in vendored specs', () => {
+    const cases: Array<[string, string, string[]]> = [
+        [
+            'specs/radarr.json',
+            '/api/v3/moviefile/{id}',
+            ['id', 'size', 'quality.quality.name', 'mediaInfo.audioLanguages', 'customFormats.id', 'customFormats.name', 'customFormatScore']
+        ],
+        [
+            'specs/radarr.json',
+            '/api/v3/history',
+            [
+                'records.customFormats.id',
+                'records.customFormats.name',
+                'records.customFormatScore',
+                'records.quality.quality.id',
+                'records.quality.quality.name',
+                'records.quality.quality.source',
+                'records.quality.quality.resolution',
+                'records.quality.quality.modifier'
+            ]
+        ],
+        [
+            'specs/sonarr.json',
+            '/api/v3/episodefile',
+            ['id', 'size', 'quality.quality.name', 'mediaInfo.audioLanguages', 'customFormats.id', 'customFormats.name', 'customFormatScore']
+        ],
+        [
+            'specs/sonarr.json',
+            '/api/v3/history',
+            [
+                'records.customFormats.id',
+                'records.customFormats.name',
+                'records.customFormatScore',
+                'records.quality.quality.id',
+                'records.quality.quality.name',
+                'records.quality.quality.source',
+                'records.quality.quality.resolution'
+            ]
+        ],
+        [
+            'specs/whisparr.json',
+            '/api/v3/episodefile',
+            ['id', 'size', 'quality.quality.name', 'mediaInfo.audioLanguages', 'customFormats.id', 'customFormats.name', 'customFormatScore']
+        ],
+        [
+            'specs/whisparr.json',
+            '/api/v3/history',
+            ['records.customFormats.id', 'records.customFormats.name', 'records.customFormatScore']
+        ]
+    ];
+
+    for (const [specFile, path, fields] of cases) {
+        it(`${specFile} GET ${path} declares the custom-format and quality fields we read`, () => {
+            const doc = read(specFile);
+            const schema = resolveResponseSchema(doc, path, 'get');
+            expect(schema, `no get ${path} in ${specFile}`).toBeDefined();
+            const missing = fields.filter(f => !specDeclaresField(doc, schema, f));
+            expect(missing, 'upstream renamed or removed a field we read').toEqual([]);
+        });
+    }
+});
+
 describe('fixtureHasField', () => {
     it('finds a top-level field on an object response', () => {
         expect(fixtureHasField({ version: '1.0' }, 'version')).toBe(true);

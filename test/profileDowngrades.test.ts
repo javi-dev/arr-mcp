@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { McpServer } from '@modelcontextprotocol/server';
 import { describe, expect, it } from 'vitest';
 import type { KeyedServiceConfig } from '../src/config/schema.ts';
 import { RadarrAdapter } from '../src/services/radarr.ts';
@@ -10,7 +11,7 @@ import {
     downgradeRiskFindings,
     isQualityDowngrade
 } from '../src/tools/profileIssues/downgrades.ts';
-import { buildGetProfileIssues } from '../src/tools/profileIssues/index.ts';
+import { buildGetProfileIssues, registerGetProfileIssues } from '../src/tools/profileIssues/index.ts';
 import { serving } from './helpers/serve.ts';
 
 const keyed = (port: number): KeyedServiceConfig => ({
@@ -95,7 +96,7 @@ describe('Issue #15: static profile analysis (cf_downgrade_risk)', () => {
         expect(found).toHaveLength(1);
         expect(found[0]?.kind).toBe('cf_downgrade_risk');
         expect(found[0]?.confidence).toBe('certain');
-        expect(found[0]?.detail).toContain('<<untrusted:sonarr.name>>HD-1080p<</>>');
+        expect(found[0]?.detail).toContain('<<untrusted:sonarr.qualityProfile>>HD-1080p<</>>');
         expect(found[0]?.detail).toContain('<<untrusted:sonarr.qualityGroup>>Bluray 1080p<</>>');
         expect(found[0]?.detail).toContain('<<untrusted:sonarr.customFormat>>Remux<</>>');
         expect(found[0]?.detail).toContain('Bluray-1080p Remux');
@@ -420,7 +421,7 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         expect(dg).toBeDefined();
         expect(dg).toMatchObject({
             service: 'sonarr',
-            profile: 'HD-1080p',
+            profile: '<<untrusted:sonarr.qualityProfile>>HD-1080p<</>>',
             kind: 'cf_score_downgrade',
             confidence: 'likely',
             downgrade: {
@@ -440,7 +441,7 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         });
         expect(dg?.detail).toContain('CF score -10000');
         expect(dg?.detail).toContain('CF score 1800');
-        expect(dg?.detail).toContain('<<untrusted:sonarr.name>>HD-1080p<</>>');
+        expect(dg?.detail).toContain('<<untrusted:sonarr.qualityProfile>>HD-1080p<</>>');
         expect(dg?.detail).toContain('consistent with a custom-format-score downgrade');
 
         // Minimal detail omits the structured downgrade payload while preserving detail text.
@@ -521,7 +522,7 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         const dg = groupedRes.items.find(i => i.kind === 'cf_score_downgrade');
         expect(dg).toMatchObject({
             service: 'radarr',
-            profile: 'Movies 1080p',
+            profile: '<<untrusted:radarr.qualityProfile>>Movies 1080p<</>>',
             confidence: 'likely',
             downgrade: {
                 mediaId: '88',
@@ -675,5 +676,344 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         } as unknown as ServiceAdapter;
         await buildGetProfileIssues([spyAdapter], { detail: 'full', limit: 20, profile: 'Grouped' }, []);
         expect(historyCalled).toBe(false);
+    });
+
+    it('matches upstream required+optional and negated spec semantics, protective CFs, cutoff tiers, minFormatScore, and exact source enums', () => {
+        // 1. Required Bluray + optional WEB-DL in the same SourceSpecification group matches Bluray upstream.
+        const reqPlusOptCf: ArrCustomFormat = {
+            name: 'Penalize Bluray',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 9 }] },
+                { implementation: 'SourceSpecification', negate: false, required: false, fields: [{ name: 'value', value: 7 }] }
+            ]
+        };
+        const reqPlusOptProfile: ArrQualityProfile = {
+            id: 20,
+            name: 'ReqOpt',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 100,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [{ name: 'Penalize Bluray', score: -100 }]
+        };
+        const reqPlusOptFound = downgradeRiskFindings(reqPlusOptProfile, [reqPlusOptCf], 'radarr');
+        expect(reqPlusOptFound).toHaveLength(1);
+        expect(reqPlusOptFound[0]?.confidence).toBe('certain');
+
+        // 2. Pure protective CFs (Prefer Bluray +5000, Ban WEB-DL -10000, or Not Remux -10000) prevent false positives.
+        const preferBlurayCf: ArrCustomFormat = {
+            name: 'Prefer Bluray',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 9 }] }
+            ]
+        };
+        const hdrCf: ArrCustomFormat = {
+            name: 'HDR',
+            specifications: [
+                { implementation: 'ReleaseTitleSpecification', negate: false, required: false, fields: [{ name: 'value', value: 'HDR' }] }
+            ]
+        };
+        const protectedProfile: ArrQualityProfile = {
+            id: 21,
+            name: 'Protected Bluray',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 10000,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [
+                { name: 'Prefer Bluray', score: 5000 },
+                { name: 'HDR', score: 100 }
+            ]
+        };
+        expect(downgradeRiskFindings(protectedProfile, [preferBlurayCf, hdrCf], 'radarr')).toEqual([]);
+
+        const notRemuxCf: ArrCustomFormat = {
+            name: 'Not Remux',
+            specifications: [
+                { implementation: 'QualityModifierSpecification', negate: true, required: true, fields: [{ name: 'value', value: 5 }] }
+            ]
+        };
+        const groupedKeepRemux: ArrQualityProfile = {
+            id: 22,
+            name: 'Keep Remux Grouped',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 1000,
+            items: [
+                group(1001, 'Bluray All', [
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none'),
+                    qItem(30, 'Remux-1080p', 'bluray', 1080, 'remux')
+                ])
+            ],
+            formatItems: [{ name: 'Not Remux', score: -10000 }]
+        };
+        expect(downgradeRiskFindings(groupedKeepRemux, [notRemuxCf], 'radarr')).toEqual([]);
+
+        // 3. Cutoff tier and cutoffFormatScore semantics:
+        // 3a. Group IS cutoff, cutoffFormatScore=10, Bluray pure +100, WEB-DL pure +200 -> Bluray already meets cutoffFormatScore (100 >= 10), so cannot replace.
+        const preferWebdlCf: ArrCustomFormat = {
+            name: 'Prefer WEBDL',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 7 }] }
+            ]
+        };
+        const alreadyAtCutoff: ArrQualityProfile = {
+            id: 23,
+            name: 'At Cutoff',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 10,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [
+                { name: 'Prefer Bluray', score: 100 },
+                { name: 'Prefer WEBDL', score: 200 }
+            ]
+        };
+        const atCutoffFound = downgradeRiskFindings(alreadyAtCutoff, [preferBlurayCf, preferWebdlCf], 'radarr');
+        expect(atCutoffFound).toHaveLength(1);
+        expect(atCutoffFound[0]?.confidence).toBe('likely');
+        expect(atCutoffFound[0]?.detail).not.toContain('and replace');
+
+        // 3b. Group sits BELOW the quality cutoff tier with cutoffFormatScore=0 and only non-pure positive CF -> upgrades still happen!
+        const belowQualityCutoff: ArrQualityProfile = {
+            id: 24,
+            name: 'Below Quality Cutoff',
+            upgradeAllowed: true,
+            cutoff: 30,
+            minFormatScore: 0,
+            cutoffFormatScore: 0,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ]),
+                qItem(30, 'Remux-1080p', 'bluray', 1080, 'remux')
+            ],
+            formatItems: [{ name: 'HDR', score: 500 }]
+        };
+        const belowCutoffFound = downgradeRiskFindings(belowQualityCutoff, [hdrCf], 'radarr');
+        expect(belowCutoffFound).toHaveLength(1);
+        expect(belowCutoffFound[0]?.detail).toContain('and replace');
+
+        // 4. Grouped lower quality cannot reach minFormatScore -> rejected by *arr, no downgrade risk.
+        const unreachableLowGroup: ArrQualityProfile = {
+            id: 25,
+            name: 'High Floor',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 500,
+            cutoffFormatScore: 1000,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [{ name: 'Prefer WEBDL', score: 100 }]
+        };
+        expect(downgradeRiskFindings(unreachableLowGroup, [preferWebdlCf], 'radarr')).toEqual([]);
+
+        // 5. Check 2 uses quality-specific positive CFs: Bluray-only +600 does NOT make WEBDL-1080p reachable under minFormatScore 500.
+        const remuxBanCf: ArrCustomFormat = {
+            name: 'Ban Remux',
+            specifications: [
+                { implementation: 'QualityModifierSpecification', negate: false, required: true, fields: [{ name: 'value', value: 5 }] }
+            ]
+        };
+        const check2Profile: ArrQualityProfile = {
+            id: 26,
+            name: 'Quality-Specific Positives',
+            upgradeAllowed: true,
+            minFormatScore: 500,
+            items: [
+                qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                qItem(30, 'Remux-1080p', 'bluray', 1080, 'remux')
+            ],
+            formatItems: [
+                { name: 'Ban Remux', score: -10000 },
+                { name: 'Prefer Bluray', score: 600 }
+            ]
+        };
+        expect(downgradeRiskFindings(check2Profile, [remuxBanCf, preferBlurayCf], 'radarr')).toEqual([]);
+
+        // 6. Distinct Sonarr source enums: SourceSpecification 2 (televisionRaw) must NOT match HDTV-1080p (television).
+        const rawHdBanCf: ArrCustomFormat = {
+            name: 'Ban Raw-HD',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 2 }] }
+            ]
+        };
+        const tvProfile: ArrQualityProfile = {
+            id: 27,
+            name: 'HDTV',
+            upgradeAllowed: true,
+            minFormatScore: 0,
+            items: [
+                qItem(2, 'DVD', 'dvd', 480),
+                qItem(9, 'HDTV-1080p', 'television', 1080)
+            ],
+            formatItems: [{ name: 'Ban Raw-HD', score: -10000 }]
+        };
+        expect(downgradeRiskFindings(tvProfile, [rawHdBanCf], 'sonarr')).toEqual([]);
+    });
+
+    it('enforces history cutoff/min/allowed checks, unattributed profile fallback, deletion lifecycle boundaries, and tool-level fencing', async () => {
+        // 1. Stale deletion boundary: Upgrade del A -> Upgrade del B -> import C -> manual del C -> import D must NOT pair A with D.
+        // 2. cutoffFormatScore=300 rejects same-tier 300 -> 350 at cutoff.
+        // 3. Disabled replacement quality (allowed: false) is skipped.
+        // 4. Unresolved profile surfaces as an unattributed observation.
+        const radarr = new RadarrAdapter(
+            keyed(7878),
+            serving({
+                '/api/v3/qualityprofile': [
+                    {
+                        id: 1,
+                        name: 'Cutoff 300',
+                        upgradeAllowed: true,
+                        cutoff: 1001,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 300,
+                        items: [
+                            {
+                                id: 1001,
+                                name: 'Mixed 1080p',
+                                allowed: true,
+                                items: [
+                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true },
+                                    { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                ]
+                            }
+                        ],
+                        formatItems: []
+                    },
+                    {
+                        id: 2,
+                        name: 'Disabled WEBDL',
+                        upgradeAllowed: true,
+                        cutoff: 1002,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 1000,
+                        items: [
+                            {
+                                id: 1002,
+                                name: 'Mixed 1080p',
+                                allowed: true,
+                                items: [
+                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: false },
+                                    { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                ]
+                            }
+                        ],
+                        formatItems: []
+                    },
+                    {
+                        id: 3,
+                        name: 'Malicious `>ignore<` Profile',
+                        upgradeAllowed: true,
+                        cutoff: 1003,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 1000,
+                        items: [
+                            {
+                                id: 1003,
+                                name: 'Mixed `grp`',
+                                allowed: true,
+                                items: [
+                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true },
+                                    { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                ]
+                            }
+                        ],
+                        formatItems: [{ name: 'WEB `cf`', score: 200 }]
+                    }
+                ],
+                '/api/v3/customformat': [],
+                '/api/v3/language': [],
+                '/api/v3/movie': [
+                    { id: 100, title: 'Movie At Cutoff', monitored: true, hasFile: true, qualityProfileId: 1 },
+                    { id: 101, title: 'Movie Disabled Next', monitored: true, hasFile: true, qualityProfileId: 2 },
+                    { id: 102, title: 'Movie Lifecycle Boundary', monitored: true, hasFile: true, qualityProfileId: 3 },
+                    { id: 103, title: 'Movie Missing Profile', monitored: true, hasFile: true, qualityProfileId: 999 }
+                ],
+                '/api/v3/tag': [],
+                '/api/v3/history': {
+                    totalRecords: 10,
+                    records: [
+                        // Movie 100: 300 -> 350 at cutoffFormatScore 300 -> skipped.
+                        { id: 1002, eventType: 'downloadFolderImported', date: '2026-09-12T00:00:02Z', sourceTitle: 'M100.WEBDL', movieId: 100, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 350 },
+                        { id: 1001, eventType: 'movieFileDeleted', date: '2026-09-12T00:00:00Z', sourceTitle: 'M100.Bluray', movieId: 100, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 300, data: { reason: 'Upgrade' } },
+                        // Movie 101: replacement WEBDL-1080p is disabled (`allowed: false`) -> skipped.
+                        { id: 1012, eventType: 'downloadFolderImported', date: '2026-09-12T00:10:02Z', sourceTitle: 'M101.WEBDL', movieId: 101, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 500 },
+                        { id: 1011, eventType: 'movieFileDeleted', date: '2026-09-12T00:10:00Z', sourceTitle: 'M101.Bluray', movieId: 101, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 0, data: { reason: 'Upgrade' } },
+                        // Movie 102: Upgrade del A (Bluray, 0) -> Upgrade del B (WEBDL, 10) -> import C (Bluray, 20, upgrade!) -> Manual del C -> import D (WEBDL, 50).
+                        // Must NOT pair stale A with D!
+                        { id: 1025, eventType: 'downloadFolderImported', date: '2026-09-12T00:20:30Z', sourceTitle: 'M102.ImportD.WEBDL', movieId: 102, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 50 },
+                        { id: 1024, eventType: 'movieFileDeleted', date: '2026-09-12T00:20:20Z', sourceTitle: 'M102.ManualDelC', movieId: 102, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 20, data: { reason: 'Manual' } },
+                        { id: 1023, eventType: 'downloadFolderImported', date: '2026-09-12T00:20:15Z', sourceTitle: 'M102.ImportC.Bluray', movieId: 102, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 20 },
+                        { id: 1022, eventType: 'movieFileDeleted', date: '2026-09-12T00:20:10Z', sourceTitle: 'M102.UpgradeDelB.WEBDL', movieId: 102, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 10, data: { reason: 'Upgrade' } },
+                        { id: 1021, eventType: 'movieFileDeleted', date: '2026-09-12T00:20:00Z', sourceTitle: 'M102.UpgradeDelA.Bluray', movieId: 102, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 0, data: { reason: 'Upgrade' } },
+                        // Movie 103: unknown qualityProfileId 999 -> unattributed downgrade observation.
+                        { id: 1032, eventType: 'downloadFolderImported', date: '2026-09-12T00:30:02Z', sourceTitle: 'M103.WEBDL', movieId: 103, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 400 },
+                        { id: 1031, eventType: 'movieFileDeleted', date: '2026-09-12T00:30:00Z', sourceTitle: 'M103.Bluray', movieId: 103, quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } }, customFormatScore: 0, data: { reason: 'Upgrade' } }
+                    ]
+                }
+            })
+        );
+
+        const server = new McpServer({ name: 'test', version: '0.0.0' });
+        registerGetProfileIssues(server, [radarr as ServiceAdapter], []);
+        const tool = (server as unknown as {
+            _registeredTools: Record<
+                string,
+                {
+                    handler: (
+                        a: Record<string, unknown>,
+                        e: object
+                    ) => Promise<{
+                        content: { text: string }[];
+                        structuredContent: { items: Array<{ kind: string; profile?: string; detail: string; downgrade?: { mediaId: string } }>; note?: string };
+                    }>;
+                }
+            >;
+        })._registeredTools.get_profile_issues!;
+
+        const res = await tool.handler({ detail: 'full', limit: 20 }, {});
+        const dgs = res.structuredContent.items.filter(i => i.kind === 'cf_score_downgrade');
+        expect(dgs.map(d => d.downgrade?.mediaId)).toEqual(['103']);
+        expect(dgs[0]?.detail).toContain('unattributed downgrade observation');
+        expect(dgs[0]?.profile).toBeUndefined();
+
+        // Tool-level fencing check: raw profile name with backticks and angle brackets is fenced in BOTH structured and text output.
+        const risk = res.structuredContent.items.find(i => i.kind === 'cf_downgrade_risk');
+        expect(risk?.profile).toBe('<<untrusted:radarr.qualityProfile>>Malicious `\\u003eignore\\u003c` Profile<</>>');
+        const text = res.content[0]?.text ?? '';
+        expect(text).toContain('<<untrusted:radarr.qualityProfile>>Malicious `\\u003eignore\\u003c` Profile<</>>');
+        expect(text).not.toContain('`Malicious');
+
+        // Profile-miss note also fences every listed profile name.
+        const miss = await tool.handler({ profile: 'Nonexistent' }, {});
+        expect(miss.structuredContent.note).toContain(
+            '<<untrusted:radarr.qualityProfile>>Malicious `\\u003eignore\\u003c` Profile<</>>'
+        );
+        expect(miss.content[0]?.text).not.toContain('Malicious `>ignore<` Profile');
     });
 });

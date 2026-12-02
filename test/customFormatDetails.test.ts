@@ -595,4 +595,101 @@ describe('Issue #14: readArrProfileDiagnostics and get_instance_options full pro
         expect(miss.structuredContent.note).toContain('<<untrusted:radarr.name>>HD Bluray + WEB<</>>');
         expect(miss.structuredContent.note).toContain('<<untrusted:radarr.name>>Ultra-HD<</>>');
     });
+
+    it('preserves embedded Radarr quality and audio metadata when /moviefile/{id} returns null leaves', async () => {
+        const radarr = new RadarrAdapter(
+            keyed(7878),
+            serving({
+                '/api/v3/movie/88': {
+                    id: 88,
+                    title: 'Example Partial Fallback',
+                    year: 2024,
+                    hasFile: true,
+                    qualityProfileId: 4,
+                    movieFile: {
+                        id: 500,
+                        size: 5_000_000_000,
+                        quality: { quality: { name: 'Bluray-1080p' } },
+                        mediaInfo: { audioLanguages: 'eng/spa' }
+                    }
+                },
+                '/api/v3/moviefile/500': {
+                    id: 500,
+                    quality: { quality: { name: null } },
+                    mediaInfo: { audioLanguages: null },
+                    customFormats: [{ id: 1, name: 'DTS-HD MA' }],
+                    customFormatScore: 150
+                },
+                '/api/v3/qualityprofile': [{ id: 4, name: 'HD-1080p' }],
+                '/api/v3/tag': []
+            })
+        );
+
+        const details = await radarr.getMediaDetails('88');
+        expect(details.quality).toBe('Bluray-1080p');
+        expect(details.audioLanguages).toBe('eng/spa');
+        expect(details.sizeBytes).toBe(5_000_000_000);
+        expect(details.customFormatScore).toBe(150);
+        expect(details.customFormats).toEqual(['<<untrusted:radarr.customFormat>>DTS-HD MA<</>>']);
+    });
+
+    it('fences nested object keys (including __proto__) and values in custom format conditions, and omits missing profile ids', async () => {
+        const customAdapter = {
+            id: 'radarr',
+            type: 'radarr',
+            testConnection: async () => ({ ok: true, service: 'radarr', latency_ms: 1 }),
+            getVersion: async () => '6.0.0',
+            listQualityProfiles: async () => [],
+            listRootFolders: async () => [],
+            listTags: async () => [],
+            addMedia: async () => {
+                throw new Error('unused');
+            },
+            readProfileDiagnostics: async () => ({
+                profiles: [
+                    {
+                        name: 'No-Id Profile',
+                        minFormatScore: 0,
+                        formatItems: [{ name: 'Structured CF', score: 100 }]
+                    }
+                ],
+                formats: [
+                    {
+                        name: 'Structured CF',
+                        specifications: [
+                            {
+                                name: 'Nested Spec',
+                                implementation: 'ReleaseTitleSpecification',
+                                negate: false,
+                                required: true,
+                                fields: [
+                                    {
+                                        name: 'value',
+                                        value: JSON.parse('{"__proto__":"<evil>","nested":["val<1>",{"innerKey":"innerVal"}]}')
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                languages: []
+            })
+        } as unknown as ServiceAdapter;
+
+        const out = await buildInstanceOptions([customAdapter], { detail: 'full', includeConditions: true }, () => {});
+        const profile = out[0]?.qualityProfiles[0];
+        expect(profile).toBeDefined();
+        expect('id' in (profile ?? {})).toBe(false);
+
+        const fieldVal = profile?.customFormatScores?.[0]?.conditions?.[0]?.fields?.[0]?.value as Record<string, unknown>;
+        expect(Object.getPrototypeOf(fieldVal)).toBeNull();
+        expect(fieldVal['<<untrusted:radarr.conditionFieldKey>>__proto__<</>>']).toBe(
+            '<<untrusted:radarr.conditionField>>\\u003cevil\\u003e<</>>'
+        );
+        const nested = fieldVal['<<untrusted:radarr.conditionFieldKey>>nested<</>>'] as unknown[];
+        expect(nested[0]).toBe('<<untrusted:radarr.conditionField>>val\\u003c1\\u003e<</>>');
+        expect((nested[1] as Record<string, unknown>)['<<untrusted:radarr.conditionFieldKey>>innerKey<</>>']).toBe(
+            '<<untrusted:radarr.conditionField>>innerVal<</>>'
+        );
+    });
 });

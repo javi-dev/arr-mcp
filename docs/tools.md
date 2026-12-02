@@ -2907,11 +2907,12 @@ Eight finding kinds, each carrying a `confidence`:
 | `language_preferred_not_required` | likely | A language format is scored, but the other formats reach the minimum without it (or there is no minimum), so a release in any language still passes. |
 | `dialect_sibling_missing` | likely | A required format covers one half of a dialect pair (Dutch/Flemish, Portuguese/Brazilian, Spanish/Latino) but not the other, rejecting that half outright. |
 | `cf_downgrade_risk` | certain or likely | Quality grouping or negative/differential custom format scores allow a lower quality or source (such as WEB-DL over Bluray, or Bluray encode over Remux) to outrank a higher one purely on custom format score. |
-| `cf_score_downgrade` | likely | Scans the newest 200 Radarr or Sonarr history rows per instance, pairing each import with its nearest preceding `Upgrade` deletion where custom format score rose while inherent quality or source dropped within the same quality tier under the current profile. Carries `downgrade` with both releases, qualities, sources and custom format scores. |
+| `cf_score_downgrade` | likely | Scans the newest 100 imports and 100 deletions per Radarr or Sonarr instance, pairing each import with its nearest preceding `Upgrade` deletion (stopping at intervening imports or non-upgrade deletions) where custom format score rose while inherent quality or source dropped within the same enabled quality tier under the current profile (or reporting an unattributed observation when the profile is unavailable). Carries `downgrade` with both releases, qualities, sources and custom format scores. |
 | `profilarr_drift` | certain | Profilarr's saved profiles have drifted from what this Radarr/Sonarr instance currently holds. |
 
 **Unverified live** (Radarr): `cf_downgrade_risk` and `cf_score_downgrade` history downgrade scan, written from the OpenAPI spec and unit tests.
 **Unverified live** (Sonarr): `cf_downgrade_risk` and `cf_score_downgrade` history downgrade scan, written from the OpenAPI spec and unit tests.
+**Unverified live** (Whisparr): static `cf_downgrade_risk` analysis, written from the OpenAPI spec and unit tests.
 
 `certain` follows directly from scores and structured rules (`unreachable_floor`,
 `knife_edge_floor`, `subset_format_scored`, `profilarr_drift`, and pure

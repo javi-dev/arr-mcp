@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { SERVICES_KEY } from '../../config/schema.ts';
 import type { ServiceInstance } from '../../config/instances.ts';
+import { shownValue } from '../../core/pastedUrl.ts';
+import { fenceText } from '../../core/fence.ts';
 import { logger } from '../../core/logger.ts';
 import { nextStepLine, stepsField, type NextStep } from '../../core/nextStep.ts';
 import { ARR_NAMES } from '../../core/resolver.ts';
@@ -45,8 +47,8 @@ import {
 
 type ArrServiceType = 'radarr' | 'sonarr' | 'whisparr' | 'lidarr';
 
-/** One page of newest history rows per Radarr/Sonarr instance for downgrade detection. */
-const HISTORY_SCAN_LIMIT = 200;
+/** Newest imports and deletions read per Radarr/Sonarr instance for downgrade detection. */
+const HISTORY_SCAN_LIMIT = 100;
 
 type ProfileIssue = {
     service: ArrServiceType;
@@ -99,7 +101,7 @@ const project = (issue: ProfileIssue, detail: DetailLevel): ProfileIssue => {
 
 function profileIssueLine(issue: ProfileIssue): string {
     const where = [issue.service, issue.instance].filter((s): s is string => s !== undefined).join('/');
-    const profile = issue.profile === undefined ? '' : ` \`${issue.profile}\``;
+    const profile = issue.profile === undefined ? '' : ` ${issue.profile}`;
     return `${where}${profile}: ${issue.kind} (${issue.confidence}): ${issue.detail}`;
 }
 
@@ -261,11 +263,15 @@ export async function buildGetProfileIssues(
             const languages: LanguageNames = new Map(data.languages.map(l => [l.id, l.name]));
             // A name typed with other casing must not read as a clean profile.
             const profiles = wanted === undefined ? data.profiles : data.profiles.filter(p => p.name.toLowerCase() === wanted);
-            for (const p of data.profiles) seenNames.add(p.name);
+            for (const p of data.profiles) {
+                if (p.name !== '') seenNames.add(fenceText(p.name, { service: adapter.id, field: 'qualityProfile' }));
+            }
             if (profiles.length > 0) profileFound = true;
 
             const service = adapter.type as ArrServiceType;
             for (const profile of profiles) {
+                const fencedProfile =
+                    profile.name === '' ? undefined : fenceText(profile.name, { service: adapter.id, field: 'qualityProfile' });
                 const findings = [
                     ...floorFindings(profile),
                     ...subsetFindings(profile, data.formats),
@@ -282,15 +288,29 @@ export async function buildGetProfileIssues(
                         remedy: `${profileOwner(service)}, ${f.remedy}`,
                         service,
                         ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
-                        profile: profile.name
+                        ...(fencedProfile === undefined ? {} : { profile: fencedProfile })
                     });
                 }
             }
 
             if ((service === 'radarr' || service === 'sonarr') && hasHistory(adapter) && (wanted === undefined || profiles.length > 0)) {
                 try {
-                    const read = await adapter.readHistory({ want: HISTORY_SCAN_LIMIT });
-                    const entries = Array.isArray(read) ? read : read.items;
+                    // Fetch imports and deletions separately so grabs/failures cannot evict upgrade pairs
+                    // from the recent window, then merge and deduplicate by `(event, id)`.
+                    const [importedRead, deletedRead] = await Promise.all([
+                        adapter.readHistory({ eventType: 'imported', want: HISTORY_SCAN_LIMIT }),
+                        adapter.readHistory({ eventType: 'deleted', want: HISTORY_SCAN_LIMIT })
+                    ]);
+                    const seenEvents = new Set<string>();
+                    const entries = [
+                        ...(Array.isArray(importedRead) ? importedRead : importedRead.items),
+                        ...(Array.isArray(deletedRead) ? deletedRead : deletedRead.items)
+                    ].filter(e => {
+                        const key = `${e.event}:${e.id}`;
+                        if (seenEvents.has(key)) return false;
+                        seenEvents.add(key);
+                        return true;
+                    });
                     const pairs = pairUpgradeDowngrades(entries, service);
                     if (pairs.length > 0) {
                         const profileByMediaId = new Map<string, MediaProfileInfo>();
@@ -344,7 +364,7 @@ export async function buildGetProfileIssues(
     );
 
     if (opts.profile !== undefined && seenNames.size > 0 && !profileFound) {
-        notes.push(`No instance checked has a quality profile named "${opts.profile}", so this empty result says nothing about it. The profiles are: ${[...seenNames].sort().join(', ')}.`);
+        notes.push(`No instance checked has a quality profile named "${shownValue(opts.profile)}", so this empty result says nothing about it. The profiles are: ${[...seenNames].sort().join(', ')}.`);
     }
 
     if (profilarr === undefined) {

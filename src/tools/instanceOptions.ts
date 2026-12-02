@@ -52,7 +52,7 @@ type ScoredCustomFormat = {
 };
 
 type QualityProfileOption = {
-    id: number;
+    id?: number;
     name: string;
     upgradeAllowed?: boolean;
     cutoff?: number;
@@ -187,9 +187,15 @@ function fenceConditionValue(value: unknown, service: string): unknown {
         return value.map(item => fenceConditionValue(item, service));
     }
     if (value !== null && typeof value === 'object') {
-        const out: Record<string, unknown> = {};
+        const out = Object.create(null) as Record<string, unknown>;
         for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            out[k] = fenceConditionValue(v, service);
+            const fencedKey = k === '' ? k : fenceText(k, { service, field: 'conditionFieldKey' });
+            Object.defineProperty(out, fencedKey, {
+                value: fenceConditionValue(v, service),
+                enumerable: true,
+                configurable: true,
+                writable: true
+            });
         }
         return out;
     }
@@ -230,7 +236,6 @@ function toFullProfileOption(
     service: string,
     includeConditions: boolean
 ): QualityProfileOption {
-    const id = profile.id ?? 0;
     const cutoffName = resolveCutoffName(profile.cutoff, profile.items, service);
     const qualities = enabledQualityTiers(profile.items, service);
     const customFormatScores: ScoredCustomFormat[] = profile.formatItems
@@ -247,9 +252,16 @@ function toFullProfileOption(
             };
         });
 
+    const displayName =
+        profile.name !== ''
+            ? fenceText(profile.name, { service, field: 'name' })
+            : profile.id !== undefined
+              ? `profile ${profile.id}`
+              : 'unnamed profile';
+
     return {
-        id,
-        name: fenceText(profile.name || `profile ${id}`, { service, field: 'name' }),
+        ...(profile.id === undefined ? {} : { id: profile.id }),
+        name: displayName,
         ...(profile.upgradeAllowed === undefined ? {} : { upgradeAllowed: profile.upgradeAllowed }),
         ...(profile.cutoff === undefined ? {} : { cutoff: profile.cutoff }),
         ...(cutoffName === undefined ? {} : { cutoffName }),
@@ -372,7 +384,9 @@ const profileText = (p: QualityProfileOption): string => {
     if (p.customFormatScores !== undefined && p.customFormatScores.length > 0) {
         parts.push(`${p.customFormatScores.length} scored CF(s)`);
     }
-    return parts.length === 0 ? `${p.name} (${p.id})` : `${p.name} (${p.id}: ${parts.join(', ')})`;
+    const idLabel = p.id === undefined ? undefined : String(p.id);
+    if (parts.length === 0) return idLabel === undefined ? p.name : `${p.name} (${idLabel})`;
+    return idLabel === undefined ? `${p.name} (${parts.join(', ')})` : `${p.name} (${idLabel}: ${parts.join(', ')})`;
 };
 
 const optionsLine = (o: InstanceOptions): string =>

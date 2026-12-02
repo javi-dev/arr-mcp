@@ -548,6 +548,7 @@ exercise. Where the tool has its own section, the same path carries an
 | `get_instance_options` | `whisparr` | Full quality profile details and custom format conditions via `readProfileDiagnostics` | No Whisparr quality profile or custom format capture; shares code with Radarr and Sonarr |
 | `get_profile_issues` | `radarr` | Static `cf_downgrade_risk` and recent history `cf_score_downgrade` scan | Written from `specs/radarr.json` and unit tests; not yet run against a live Radarr with score-driven downgrades |
 | `get_profile_issues` | `sonarr` | Static `cf_downgrade_risk` and recent history `cf_score_downgrade` scan | Written from `specs/sonarr.json` and unit tests; not yet run against a live Sonarr with score-driven downgrades |
+| `get_profile_issues` | `whisparr` | Static `cf_downgrade_risk` analysis | Written from `specs/whisparr.json` and unit tests; no live Whisparr capture |
 
 ## The audit trail
 
