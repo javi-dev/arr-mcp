@@ -5,7 +5,7 @@ import { shownValue } from '../core/pastedUrl.ts';
 import type { components as LidarrSchemas } from './generated/lidarr.ts';
 import type { components as RadarrSchemas } from './generated/radarr.ts';
 import type { components as SonarrSchemas } from './generated/sonarr.ts';
-import type { Tag, TagDetail, TagUsage } from './types.ts';
+import type { Tag, TagDetail, TagManageCapable, TagUsage } from './types.ts';
 
 /**
  * Shared tag lifecycle helpers for Radarr (`/api/v3`), Sonarr (`/api/v3`) and
@@ -60,24 +60,36 @@ const _checkTagDetails: _CheckTagDetailsResources = true;
 void _checkTags;
 void _checkTagDetails;
 
-const KNOWN_DETAIL_KEYS = new Set([
-    'id',
-    'label',
-    'movieIds',
-    'seriesIds',
-    'artistIds',
-    'delayProfileIds',
-    'importListIds',
-    'notificationIds',
-    'releaseProfileIds',
-    'restrictionIds',
-    'excludedReleaseProfileIds',
-    'indexerIds',
-    'downloadClientIds',
-    'autoTagIds'
-]);
+type UsageBucket = Exclude<keyof TagUsage, 'total'>;
 
-const countIds = (ids: readonly unknown[] | null | undefined): number => (Array.isArray(ids) ? ids.length : 0);
+/**
+ * Single source of truth for tag usage buckets, raw API keys and display nouns.
+ * Sonarr and Lidarr still name release profiles `restrictionIds` on the wire,
+ * so both `releaseProfileIds` and `restrictionIds` fold into `releaseProfiles`.
+ */
+const USAGE_SPECS: ReadonlyArray<{
+    readonly key: UsageBucket;
+    readonly rawKeys: readonly (keyof RawTagDetails)[];
+    readonly singular: string;
+    readonly plural: string;
+}> = [
+    { key: 'movies', rawKeys: ['movieIds'], singular: 'movie', plural: 'movies' },
+    { key: 'series', rawKeys: ['seriesIds'], singular: 'series', plural: 'series' },
+    { key: 'artists', rawKeys: ['artistIds'], singular: 'artist', plural: 'artists' },
+    { key: 'indexers', rawKeys: ['indexerIds'], singular: 'indexer', plural: 'indexers' },
+    { key: 'notifications', rawKeys: ['notificationIds'], singular: 'notification', plural: 'notifications' },
+    { key: 'delayProfiles', rawKeys: ['delayProfileIds'], singular: 'delay profile', plural: 'delay profiles' },
+    { key: 'importLists', rawKeys: ['importListIds'], singular: 'import list', plural: 'import lists' },
+    { key: 'releaseProfiles', rawKeys: ['releaseProfileIds', 'restrictionIds'], singular: 'release profile', plural: 'release profiles' },
+    { key: 'excludedReleaseProfiles', rawKeys: ['excludedReleaseProfileIds'], singular: 'excluded release profile', plural: 'excluded release profiles' },
+    { key: 'downloadClients', rawKeys: ['downloadClientIds'], singular: 'download client', plural: 'download clients' },
+    { key: 'autoTags', rawKeys: ['autoTagIds'], singular: 'auto-tag', plural: 'auto-tags' },
+    { key: 'other', rawKeys: [], singular: 'other reference', plural: 'other references' }
+];
+
+const KNOWN_DETAIL_KEYS = new Set<string>(['id', 'label', ...USAGE_SPECS.flatMap(spec => spec.rawKeys)]);
+
+const countIds = (ids: unknown): number => (Array.isArray(ids) ? ids.length : 0);
 
 /** Validates a tag label against the *arr tag format (`^[a-z0-9-]+$`). */
 export function assertValidTagLabel(service: string, label: string, field = 'label'): string {
@@ -95,56 +107,45 @@ export function assertValidTagLabel(service: string, label: string, field = 'lab
 }
 
 function mapTagUsage(row: RawTagDetails): TagUsage {
-    const movies = countIds(row.movieIds);
-    const series = countIds(row.seriesIds);
-    const artists = countIds(row.artistIds);
-    const delayProfiles = countIds(row.delayProfileIds);
-    const importLists = countIds(row.importListIds);
-    const notifications = countIds(row.notificationIds);
-    const releaseProfiles = countIds(row.releaseProfileIds);
-    const restrictions = countIds(row.restrictionIds);
-    const excludedReleaseProfiles = countIds(row.excludedReleaseProfileIds);
-    const indexers = countIds(row.indexerIds);
-    const downloadClients = countIds(row.downloadClientIds);
-    const autoTags = countIds(row.autoTagIds);
+    const counts: Record<UsageBucket, number> = {
+        movies: 0,
+        series: 0,
+        artists: 0,
+        indexers: 0,
+        notifications: 0,
+        delayProfiles: 0,
+        importLists: 0,
+        releaseProfiles: 0,
+        excludedReleaseProfiles: 0,
+        downloadClients: 0,
+        autoTags: 0,
+        other: 0
+    };
 
-    let other = 0;
-    for (const [key, value] of Object.entries(row as Record<string, unknown>)) {
-        if (KNOWN_DETAIL_KEYS.has(key) || !key.endsWith('Ids')) continue;
-        if (Array.isArray(value)) other += value.length;
+    for (const spec of USAGE_SPECS) {
+        let sum = 0;
+        for (const rawKey of spec.rawKeys) {
+            sum += countIds(row[rawKey]);
+        }
+        counts[spec.key] = sum;
     }
 
-    const total =
-        movies +
-        series +
-        artists +
-        delayProfiles +
-        importLists +
-        notifications +
-        releaseProfiles +
-        restrictions +
-        excludedReleaseProfiles +
-        indexers +
-        downloadClients +
-        autoTags +
-        other;
+    for (const [key, value] of Object.entries(row as Record<string, unknown>)) {
+        if (KNOWN_DETAIL_KEYS.has(key) || !key.endsWith('Ids')) continue;
+        counts.other += countIds(value);
+    }
 
-    return {
-        movies,
-        series,
-        artists,
-        delayProfiles,
-        importLists,
-        notifications,
-        releaseProfiles,
-        restrictions,
-        excludedReleaseProfiles,
-        indexers,
-        downloadClients,
-        autoTags,
-        other,
-        total
-    };
+    const total = USAGE_SPECS.reduce((sum, spec) => sum + counts[spec.key], 0);
+    return { ...counts, total };
+}
+
+/** Human-readable breakdown of tag usage counts for previews and conflict refusals. */
+export function formatTagUsage(usage: TagUsage): string {
+    const parts = USAGE_SPECS.flatMap(spec => {
+        const count = usage[spec.key];
+        return count > 0 ? [`${count} ${count === 1 ? spec.singular : spec.plural}`] : [];
+    });
+    return parts.length === 0 ? 'no items or rules' : parts.join(', ');
 }
 
 export async function readArrTagDetails(http: ServiceHttp, service: string): Promise<TagDetail[]> {
@@ -175,6 +176,34 @@ export async function createArrTag(http: ServiceHttp, service: string, label: st
     };
 }
 
+/**
+ * Creates tags sequentially, preserving `ServiceError.kind`, `detail`, `status`
+ * and `cause` if a later tag fails while naming every tag already created.
+ */
+export async function createArrTagsInOrder(
+    adapter: TagManageCapable & { readonly id: string },
+    labels: readonly string[],
+    partialRemedy: string
+): Promise<Tag[]> {
+    const created: Tag[] = [];
+    for (const label of labels) {
+        try {
+            created.push(await adapter.createTag(label));
+        } catch (err) {
+            if (created.length === 0) throw err;
+            const done = created.map(t => `${t.display} (id ${t.id})`).join(', ');
+            const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
+            const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
+            throw new ServiceError(kind, adapter.id, `created ${done}, then failed creating tag "${label}": ${detail}`, {
+                remedy: partialRemedy,
+                ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                cause: err
+            });
+        }
+    }
+    return created;
+}
+
 export async function renameArrTag(http: ServiceHttp, service: string, id: number, label: string): Promise<Tag> {
     assertValidTagLabel(service, label, 'new_label');
     if (!Number.isInteger(id) || id <= 0) {
@@ -192,11 +221,26 @@ export async function renameArrTag(http: ServiceHttp, service: string, id: numbe
     };
 }
 
+/**
+ * Radarr, Sonarr and Lidarr (`TagService.Delete`) refuse deleting any tag still
+ * referenced by items, rules or (on Lidarr) root-folder defaults with HTTP 409.
+ */
 export async function deleteArrTag(http: ServiceHttp, service: string, id: number): Promise<void> {
     if (!Number.isInteger(id) || id <= 0) {
         throw new ServiceError('InvalidRequest', service, `"${id}" is not a valid tag id`, {
             remedy: 'Pass a positive integer tag id.'
         });
     }
-    await http.delete(`${http.apiRoot}/tag/${id}`);
+    try {
+        await http.delete(`${http.apiRoot}/tag/${id}`);
+    } catch (err) {
+        if (err instanceof ServiceError && err.status === 409) {
+            throw new ServiceError('InvalidRequest', service, `cannot delete tag #${id}: ${service} reports it is still in use`, {
+                status: err.status,
+                cause: err,
+                remedy: 'Remove this tag from every referencing item, rule or root-folder default first (use update_media for library items), then delete it.'
+            });
+        }
+        throw err;
+    }
 }

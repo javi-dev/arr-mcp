@@ -3,8 +3,10 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import type { NextStep } from '../core/nextStep.ts';
+import { shownValue } from '../core/pastedUrl.ts';
 import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
-import { assertValidTagLabel } from '../services/arrTags.ts';
+import { assertValidTagLabel, createArrTagsInOrder } from '../services/arrTags.ts';
+import { ArrUpdateReadbackError } from '../services/arrUpdate.ts';
 import {
     hasArtistMonitor,
     hasMediaAdd,
@@ -297,7 +299,7 @@ export function registerUpdateMedia(
             }
 
             if (create_missing_tags && tags === undefined) {
-                throw new ServiceError('InvalidRequest', service, 'create_missing_tags requires `tags`', {
+                throw new ServiceError('InvalidRequest', adapter.id, 'create_missing_tags requires `tags`', {
                     remedy: 'Pass `tags` with the labels to assign, or drop `create_missing_tags`.'
                 });
             }
@@ -408,26 +410,28 @@ export function registerUpdateMedia(
                             continue;
                         }
                         if (exact.length > 1) {
-                            throw new ServiceError('InvalidRequest', service, `"${requested}" matches more than one tag on ${service}`, {
+                            throw new ServiceError('InvalidRequest', adapter.id, `"${shownValue(requested)}" matches more than one tag on ${adapter.id}`, {
                                 remedy: `Be exact. It matches: ${exact.map(t => `${t.display} (id ${t.id})`).join('; ')}. Naming the id is unambiguous.`
                             });
                         }
                         if (/^\d+$/.test(requested)) {
-                            throw new ServiceError('NotFound', service, `no tag on ${service} has id "${requested}"`, {
+                            throw new ServiceError('NotFound', adapter.id, `no tag on ${adapter.id} has id "${requested}"`, {
                                 remedy:
                                     knownTags.length === 0
                                         ? 'Numeric values in update_media tags match tag ids. Use manage_tag to create a numeric label, or pass a tag label matching ^[a-z0-9-]+$.'
                                         : `Numeric values in update_media tags match tag ids. Available: ${knownTags.map(t => `${t.display} (id ${t.id})`).join('; ')}. Use manage_tag to create a numeric label.`
                             });
                         }
-                        assertValidTagLabel(service, requested);
+                        assertValidTagLabel(adapter.id, requested);
                         if (!missingSeen.has(requested)) {
                             missingSeen.add(requested);
                             tagsToCreate.push(requested);
                         }
                     }
                     if (tagsToCreate.length > 0 && !hasTagManagement(adapter)) {
-                        throw new ServiceError('NotFound', adapter.id, `${adapter.id} cannot create tags`);
+                        throw new ServiceError('InvalidRequest', adapter.id, `${adapter.id} cannot create tags`, {
+                            remedy: 'Create the tags on the service first, then pass them without `create_missing_tags`.'
+                        });
                     }
                     resolvedTags = [...existingById.values()];
                 }
@@ -559,6 +563,7 @@ export function registerUpdateMedia(
                     ...(series_type === undefined ? {} : { seriesType: series_type }),
                     ...(newItemsChanged ? { monitorNewItems: monitor_new_items } : {}),
                     ...(tagIds === undefined ? {} : { tagIds }),
+                    ...(tagsChanged ? { currentTagIds: [...new Set(current.tagIds)].sort((a, b) => a - b) } : {}),
                     ...(tagsToCreate.length === 0 ? {} : { createTags: tagsToCreate }),
                     ...(metadataProfile === undefined || metadataProfile.id === current.metadataProfileId
                         ? {}
@@ -605,25 +610,17 @@ export function registerUpdateMedia(
                 metadataProfileId?: number;
             };
 
-            const createdTags: Tag[] = [];
-            if (a.createTags !== undefined && a.createTags.length > 0) {
-                if (!hasTagManagement(adapter)) {
-                    throw new ServiceError('NotFound', adapter.id, `${adapter.id} cannot create tags`);
-                }
-                for (const label of a.createTags) {
-                    try {
-                        createdTags.push(await adapter.createTag(label));
-                    } catch (err) {
-                        if (createdTags.length === 0) throw err;
-                        const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
-                        const message = err instanceof Error ? err.message : String(err);
-                        throw new ServiceError(
-                            'UpstreamError',
-                            adapter.id,
-                            `created ${done}, then failed creating tag "${label}": ${message}`,
-                            { remedy: 'Already-created tags remain on the service; the item itself was not updated.' }
-                        );
-                    }
+            let createdTags: Tag[] = [];
+            if (a.createTags !== undefined && a.createTags.length > 0 && hasTagManagement(adapter)) {
+                try {
+                    createdTags = await createArrTagsInOrder(
+                        adapter,
+                        a.createTags,
+                        'Already-created tags remain on the service; the item itself was not updated.'
+                    );
+                } catch (err) {
+                    context.library.invalidate();
+                    throw err;
                 }
             }
 
@@ -649,14 +646,35 @@ export function registerUpdateMedia(
                     moveFiles: a.moveFiles ?? false
                 });
             } catch (err) {
+                if (err instanceof ArrUpdateReadbackError) {
+                    context.library.invalidate();
+                    if (createdTags.length === 0) throw err;
+                    const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
+                    throw new ServiceError(
+                        err.kind,
+                        adapter.id,
+                        `created ${done}, and ${adapter.id} accepted the update to ${adapter.id}:${id}, but reading it back failed: ${err.readbackDetail}`,
+                        {
+                            remedy: 'Both the newly created tags and the item update were accepted by the service. Check get_media_details before retrying.',
+                            ...(err.status === undefined ? {} : { status: err.status }),
+                            cause: err
+                        }
+                    );
+                }
                 if (createdTags.length === 0) throw err;
+                context.library.invalidate();
                 const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
-                const message = err instanceof Error ? err.message : String(err);
+                const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
+                const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
                 throw new ServiceError(
-                    'UpstreamError',
+                    kind,
                     adapter.id,
-                    `created ${done}, then failed updating ${adapter.id}:${id}: ${message}`,
-                    { remedy: 'The newly created tags remain on the service. Re-run update_media to apply the item update.' }
+                    `created ${done}, then failed updating ${adapter.id}:${id}: ${detail}`,
+                    {
+                        remedy: 'The newly created tags remain on the service. Re-run update_media to apply the item update.',
+                        ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                        cause: err
+                    }
                 );
             }
 

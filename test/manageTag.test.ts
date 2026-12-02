@@ -35,6 +35,8 @@ function mockArr(opts: {
     tags?: TagRow[];
     details?: TagDetailRow[];
     failCreateOn?: string;
+    failRenameStatus?: number;
+    failDeleteStatus?: number;
     createResponse?: (label: string, nextId: number) => Response;
 } = {}) {
     const apiRoot = opts.apiRoot ?? '/api/v3';
@@ -75,6 +77,9 @@ function mockArr(opts: {
         }
         const tagIdMatch = new RegExp(`^${apiRoot}/tag/(\\d+)$`).exec(url.pathname);
         if (tagIdMatch !== null && method === 'PUT') {
+            if (opts.failRenameStatus !== undefined) {
+                return jsonResponse([{ propertyName: 'Label', errorMessage: 'Duplicate tag label' }], opts.failRenameStatus);
+            }
             const id = Number(tagIdMatch[1]);
             const label = String(body?.['label'] ?? '');
             const existing = tags.find(t => t.id === id);
@@ -84,6 +89,9 @@ function mockArr(opts: {
             return jsonResponse({ id, label }, 200);
         }
         if (tagIdMatch !== null && method === 'DELETE') {
+            if (opts.failDeleteStatus !== undefined) {
+                return jsonResponse({ message: 'Tag cannot be deleted since it is still in use' }, opts.failDeleteStatus);
+            }
             const id = Number(tagIdMatch[1]);
             const idx = tags.findIndex(t => t.id === id);
             if (idx >= 0) tags.splice(idx, 1);
@@ -232,13 +240,28 @@ describe('manage_tag create', () => {
         await expect(h.call({ service: 'radarr', action: 'create' })).rejects.toThrow(/requires `label` or `labels`/);
     });
 
-    it('reports already-created tags when a batch create fails partway through', async () => {
+    it('reports already-created tags without duplicating prefixes when a batch create fails partway through', async () => {
         const m = mockArr({ tags: [], details: [], failCreateOn: 'broken-tag' });
         const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
 
-        await expect(
-            apply(h, { service: 'radarr', action: 'create', labels: ['keep', 'broken-tag'] })
-        ).rejects.toThrow(/created .*keep.* \(id 1\), then failed creating "broken-tag"/);
+        const err = await apply(h, { service: 'radarr', action: 'create', labels: ['keep', 'broken-tag'] }).then(
+            () => undefined,
+            (e: unknown) => e as { message: string; detail?: string }
+        );
+        expect(err?.detail).toMatch(/^created .*keep.* \(id 1\), then failed creating tag "broken-tag": HTTP 400/);
+        expect(err?.detail).not.toContain('radarr upstream error:');
+        expect(h.invalidate).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails cleanly when POST /tag returns no valid positive id', async () => {
+        const m = mockArr({
+            tags: [],
+            details: [],
+            createResponse: label => jsonResponse({ id: 0, label }, 201)
+        });
+        const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
+
+        await expect(apply(h, { service: 'radarr', action: 'create', label: 'keep' })).rejects.toThrow(/returned no id/);
     });
 
     it('refuses a confirm token if a tag was created externally before confirmation', async () => {
@@ -246,7 +269,6 @@ describe('manage_tag create', () => {
         const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
 
         const preview = await h.call({ service: 'radarr', action: 'create', labels: ['keep', 'prefer-4k'] });
-        // Simulate external creation of 'keep' before confirm
         m.tags.push({ id: 9, label: 'keep' });
 
         const second = await h.call({
@@ -324,7 +346,7 @@ describe('manage_tag rename', () => {
         });
     });
 
-    it('renames by label on Sonarr and Lidarr, and returns no-op when unchanged', async () => {
+    it('renames by label on Sonarr (folding restrictionIds into release profiles) and Lidarr, and returns no-op when unchanged', async () => {
         const sonarrMock = mockArr({
             apiRoot: '/api/v3',
             details: [{ id: 5, label: 'old-tag', seriesIds: [11], restrictionIds: [2], excludedReleaseProfileIds: [3] }]
@@ -342,7 +364,7 @@ describe('manage_tag rename', () => {
 
         const sonarrPreview = await h.call({ service: 'sonarr', action: 'rename', label: 'OLD-TAG', new_label: 'new-tag' });
         expect(sonarrPreview.structuredContent.effects.join(' ')).toContain('1 series');
-        expect(sonarrPreview.structuredContent.effects.join(' ')).toContain('1 restriction');
+        expect(sonarrPreview.structuredContent.effects.join(' ')).toContain('1 release profile');
         expect(sonarrPreview.structuredContent.effects.join(' ')).toContain('1 excluded release profile');
 
         const lidarrRes = await apply(h, { service: 'lidarr', action: 'rename', label: 'music-old', new_label: 'music-new' });
@@ -355,6 +377,28 @@ describe('manage_tag rename', () => {
 
         const noop = await h.call({ service: 'lidarr', action: 'rename', id: 8, new_label: 'music-new' });
         expect(noop.structuredContent.noop).toBe(true);
+    });
+
+    it('rejects a stale confirm token on rename when usage changes and surfaces upstream PUT failures', async () => {
+        const m = mockArr({ details: [{ id: 1, label: 'old-tag', movieIds: [10] }] });
+        const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
+
+        const preview = await h.call({ service: 'radarr', action: 'rename', id: 1, new_label: 'new-tag' });
+        m.details[0]!['movieIds'] = [10, 20];
+
+        const stale = await h.call({
+            service: 'radarr',
+            action: 'rename',
+            id: 1,
+            new_label: 'new-tag',
+            confirm: preview.structuredContent.confirm_token
+        });
+        expect(stale.structuredContent.applied).toBe(false);
+        expect(m.sent.filter(r => r.method === 'PUT')).toEqual([]);
+
+        const failMock = mockArr({ details: [{ id: 1, label: 'old-tag', movieIds: [] }], failRenameStatus: 400 });
+        const hFail = harness({ adapters: [new RadarrAdapter(keyed(7878), failMock.impl)] });
+        await expect(apply(hFail, { service: 'radarr', action: 'rename', id: 1, new_label: 'new-tag' })).rejects.toThrow(/Duplicate tag label/);
     });
 
     it('refuses conflicts, unknown tags (never substring matching), invalid new_label, and mismatched id/label', async () => {
@@ -393,46 +437,63 @@ describe('manage_tag delete', () => {
         expect(dry.structuredContent.tier).toBe('destructive');
     });
 
-    it('previews reference warning from /tag/detail and deletes on confirmation across Radarr and Lidarr', async () => {
+    it('refuses deletion in preview when /tag/detail reports references, naming the usage counts', async () => {
+        const m = mockArr({
+            details: [{ id: 1, label: '4k', movieIds: [10, 20], indexerIds: [3], notificationIds: [7] }]
+        });
+        const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
+
+        await expect(h.call({ service: 'radarr', action: 'delete', label: '4k' })).rejects.toThrow(
+            /still referenced by 2 movies, 1 indexer, 1 notification \(4 total\) and cannot be deleted while in use/
+        );
+        expect(m.sent.filter(r => r.method === 'DELETE')).toEqual([]);
+    });
+
+    it('deletes unused tags on confirmation across Radarr, Sonarr and Lidarr (noting Lidarr root-folder defaults)', async () => {
         const radarrMock = mockArr({
             apiRoot: '/api/v3',
-            details: [
-                { id: 1, label: '4k', movieIds: [10, 20], indexerIds: [3], notificationIds: [7] },
-                { id: 2, label: 'unused', movieIds: [] }
-            ]
+            details: [{ id: 2, label: 'unused', movieIds: [] }]
+        });
+        const sonarrMock = mockArr({
+            apiRoot: '/api/v3',
+            details: [{ id: 3, label: 'old-show-tag', seriesIds: [] }]
         });
         const lidarrMock = mockArr({
             apiRoot: '/api/v1',
-            details: [{ id: 4, label: 'vinyl', artistIds: [100] }]
+            details: [{ id: 4, label: 'vinyl', artistIds: [] }]
         });
         const h = harness({
             adapters: [
                 new RadarrAdapter(keyed(7878), radarrMock.impl),
+                new SonarrAdapter(keyed(8989), sonarrMock.impl),
                 new LidarrAdapter(keyed(8686), lidarrMock.impl)
             ]
         });
 
-        const usedPreview = await h.call({ service: 'radarr', action: 'delete', label: '4k' });
-        expect(usedPreview.structuredContent.tier).toBe('destructive');
-        expect(usedPreview.structuredContent.effects[0]).toMatch(/Warning: referenced by 2 movies, 1 indexer, 1 notification \(4 total\)/);
-
-        const deletedUsed = await h.call({
-            service: 'radarr',
-            action: 'delete',
-            label: '4k',
-            confirm: usedPreview.structuredContent.confirm_token
-        });
-        expect(deletedUsed.structuredContent.applied).toBe(true);
+        const radarrRes = await apply(h, { service: 'radarr', action: 'delete', label: 'unused' });
+        expect(radarrRes.structuredContent.applied).toBe(true);
         expect(radarrMock.sent.find(r => r.method === 'DELETE')).toEqual({
-            path: '/api/v3/tag/1',
+            path: '/api/v3/tag/2',
             method: 'DELETE',
             body: undefined
         });
 
-        const unusedPreview = await h.call({ service: 'radarr', action: 'delete', id: 2, dry_run: true });
-        expect(unusedPreview.structuredContent.effects[0]).toContain('Currently referenced by no items or rules.');
+        const sonarrRes = await apply(h, { service: 'sonarr', action: 'delete', id: 3 });
+        expect(sonarrRes.structuredContent.applied).toBe(true);
+        expect(sonarrMock.sent.find(r => r.method === 'DELETE')).toEqual({
+            path: '/api/v3/tag/3',
+            method: 'DELETE',
+            body: undefined
+        });
 
-        const lidarrDeleted = await apply(h, { service: 'lidarr', action: 'delete', id: 4 });
+        const lidarrPreview = await h.call({ service: 'lidarr', action: 'delete', id: 4 });
+        expect(lidarrPreview.structuredContent.effects[0]).toContain('root-folder default tags');
+        const lidarrDeleted = await h.call({
+            service: 'lidarr',
+            action: 'delete',
+            id: 4,
+            confirm: lidarrPreview.structuredContent.confirm_token
+        });
         expect(lidarrDeleted.structuredContent.applied).toBe(true);
         expect(lidarrMock.sent.find(r => r.method === 'DELETE')).toEqual({
             path: '/api/v1/tag/4',
@@ -441,21 +502,37 @@ describe('manage_tag delete', () => {
         });
     });
 
-    it('rejects a confirm token if tag references changed between preview and confirmation', async () => {
+    it('translates upstream HTTP 409 on DELETE into an actionable InvalidRequest error', async () => {
+        const lidarrMock = mockArr({
+            apiRoot: '/api/v1',
+            details: [{ id: 4, label: 'vinyl', artistIds: [] }],
+            failDeleteStatus: 409
+        });
+        const h = harness({ adapters: [new LidarrAdapter(keyed(8686), lidarrMock.impl)] });
+
+        await expect(apply(h, { service: 'lidarr', action: 'delete', id: 4 })).rejects.toMatchObject({
+            kind: 'InvalidRequest',
+            status: 409,
+            detail: expect.stringContaining('still in use'),
+            remedy: expect.stringContaining('root-folder default')
+        });
+    });
+
+    it('refuses confirmation if tag references appear between preview and confirmation', async () => {
         const m = mockArr({ details: [{ id: 2, label: 'unused', movieIds: [] }] });
         const h = harness({ adapters: [new RadarrAdapter(keyed(7878), m.impl)] });
 
         const preview = await h.call({ service: 'radarr', action: 'delete', id: 2 });
-        // A movie is tagged with #2 before confirmation
         m.details[0]!['movieIds'] = [55];
 
-        const second = await h.call({
-            service: 'radarr',
-            action: 'delete',
-            id: 2,
-            confirm: preview.structuredContent.confirm_token
-        });
-        expect(second.structuredContent.applied).toBe(false);
+        await expect(
+            h.call({
+                service: 'radarr',
+                action: 'delete',
+                id: 2,
+                confirm: preview.structuredContent.confirm_token
+            })
+        ).rejects.toThrow(/still referenced by 1 movie/);
         expect(m.sent.filter(r => r.method === 'DELETE')).toEqual([]);
     });
 
@@ -506,7 +583,6 @@ describe('adapter tag cache invalidation', () => {
         const adapter = new RadarrAdapter(keyed(7878), impl);
         await adapter.listLibrary();
         expect(tagReads).toBe(1);
-        // Cached hit does not re-read /tag
         await adapter.listLibrary();
         expect(tagReads).toBe(1);
 

@@ -403,7 +403,7 @@ export class SonarrAdapter
     }
 
     async updateMedia(id: string, opts: MediaUpdateOptions): Promise<MediaUpdateState> {
-        return updateArrMedia(this.http, this.id, 'series', id, opts);
+        return updateArrMedia(this.http, this.id, 'series', id, opts, () => this.libraryCache.clear());
     }
 
     /** Sonarr resolves by TVDB id, not TMDB: Radarr's id will match nothing. */

@@ -106,11 +106,14 @@ confirmation token so a change between preview and confirmation asks again.
 (`rename`) need only `safe_write`: creating adds definitions without touching
 any item or rule, and renaming keeps every id-based reference attached and is
 reversed by renaming back. Deleting a tag (`delete`) needs `destructive`: it
-permanently removes the tag and strips it from every referencing movie, series,
-artist, indexer, notification and rule, and recreating the same label gets a
-new id that does not restore those associations. Both `rename` and `delete`
-read `/tag/detail` to report usage counts in the preview and bind those counts
-into the confirmation token.
+permanently removes the tag id, and recreating the same label later allocates a
+new id. Upstream Radarr, Sonarr and Lidarr (`TagService.Delete`) refuse
+deleting any tag still in use with HTTP 409, so `manage_tag` reads
+`/tag/detail`, refuses deletion in preview whenever any referencing item or
+rule is reported, and translates upstream 409 conflicts (for example Lidarr
+root-folder default tags omitted from `/tag/detail`, or concurrent assignments)
+into an actionable remedy. Both `rename` and `delete` bind the observed usage
+counts into the confirmation token.
 
 `fix_profile` is destructive because the profile decides what an instance
 grabs from then on, and the old minimum comes back only by editing it by hand;

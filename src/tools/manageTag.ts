@@ -3,7 +3,7 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import { fenceText } from '../core/fence.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { assertValidTagLabel } from '../services/arrTags.ts';
+import { assertValidTagLabel, createArrTagsInOrder, formatTagUsage } from '../services/arrTags.ts';
 import {
     hasTagManagement,
     type ServiceAdapter,
@@ -23,9 +23,11 @@ import { registerWriteTool, type WriteContext, type WritePlan } from './write.ts
  * - `create` is safe: adds new tag definitions without touching any item or rule.
  * - `rename` is safe: updates the label on an existing tag id while keeping all
  *   referencing items and rules attached; reversible by renaming it back.
- * - `delete` is destructive: permanently removes the tag id and strips it from
- *   every referencing movie, series, artist, indexer, notification and rule;
- *   recreating the label gets a new id and does not restore those associations.
+ * - `delete` is destructive: permanently removes the tag id (recreating the same
+ *   label allocates a new id). Upstream `TagService.Delete` refuses tags still
+ *   in use with HTTP 409, so `plan` refuses whenever `/tag/detail` reports
+ *   references and `deleteArrTag` translates any upstream 409 conflict (such as
+ *   Lidarr root-folder defaults or concurrent assignments) into a clear remedy.
  */
 
 type TagManageable = ServiceAdapter & TagManageCapable;
@@ -87,30 +89,6 @@ type DeleteBound = {
 };
 
 type ManageTagBound = CreateBound | RenameBound | DeleteBound;
-
-const USAGE_LABELS: ReadonlyArray<readonly [Exclude<keyof TagUsage, 'total'>, string, string]> = [
-    ['movies', 'movie', 'movies'],
-    ['series', 'series', 'series'],
-    ['artists', 'artist', 'artists'],
-    ['indexers', 'indexer', 'indexers'],
-    ['notifications', 'notification', 'notifications'],
-    ['delayProfiles', 'delay profile', 'delay profiles'],
-    ['importLists', 'import list', 'import lists'],
-    ['releaseProfiles', 'release profile', 'release profiles'],
-    ['restrictions', 'restriction', 'restrictions'],
-    ['excludedReleaseProfiles', 'excluded release profile', 'excluded release profiles'],
-    ['downloadClients', 'download client', 'download clients'],
-    ['autoTags', 'auto-tag', 'auto-tags'],
-    ['other', 'other reference', 'other references']
-];
-
-function formatTagUsage(usage: TagUsage): string {
-    const parts = USAGE_LABELS.flatMap(([key, singular, plural]) => {
-        const count = usage[key];
-        return count > 0 ? [`${count} ${count === 1 ? singular : plural}`] : [];
-    });
-    return parts.length === 0 ? 'no items or rules' : parts.join(', ');
-}
 
 function availableTagsRemedy(tags: readonly Tag[]): string {
     if (tags.length === 0) return 'This instance has no tags configured.';
@@ -294,8 +272,8 @@ async function planRename(
 
     const usageLine =
         existing.usage.total === 0
-            ? 'Currently referenced by no items or rules.'
-            : `Currently referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total). All references stay attached to tag #${existing.id} under the new label.`;
+            ? 'Reported by /tag/detail as referenced by no items or rules.'
+            : `Reported by /tag/detail as referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total). All existing references stay attached to tag #${existing.id} under the new label.`;
 
     return {
         target,
@@ -337,19 +315,30 @@ async function planDelete(
 
     const details = await adapter.listTagDetails();
     const existing = resolveExistingTag(details, adapter.id, args.id, args.label);
-    const target = `${adapter.id}:${existing.id}`;
 
-    const usageEffect =
-        existing.usage.total > 0
-            ? `Warning: referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total). Deleting removes this tag from every referencing item and rule; recreating a tag with the same label gets a new id and will not restore those associations.`
-            : 'Currently referenced by no items or rules.';
+    if (existing.usage.total > 0) {
+        throw new ServiceError(
+            'InvalidRequest',
+            adapter.id,
+            `tag ${existing.display} (id ${existing.id}) is still referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total) and cannot be deleted while in use`,
+            {
+                remedy: 'Remove this tag from every referencing item and rule first (use update_media for library items, or the service UI for indexers, notifications and profiles), then delete it.'
+            }
+        );
+    }
+
+    const target = `${adapter.id}:${existing.id}`;
+    const lidarrNote =
+        adapter.type === 'lidarr'
+            ? ' Note: Lidarr omits root-folder default tags from /tag/detail and will still refuse deletion if a root folder uses this tag.'
+            : '';
 
     return {
         target,
-        summary: `Delete tag ${existing.display} (id ${existing.id}) from ${adapter.id}.`,
+        summary: `Delete unused tag ${existing.display} (id ${existing.id}) from ${adapter.id}.`,
         effects: [
-            usageEffect,
-            `Permanently deletes tag #${existing.id} (${existing.display}) from ${adapter.id}.`
+            `Reported by /tag/detail as referenced by no items or rules.${lidarrNote}`,
+            `Permanently deletes tag #${existing.id} (${existing.display}) from ${adapter.id}. Recreating the label later allocates a new id.`
         ],
         args: {
             action: 'delete',
@@ -369,7 +358,7 @@ export function registerManageTag(
         name: 'manage_tag',
         title: 'Create, rename or delete a tag',
         description:
-            'Creates, renames or deletes tags in {{and: radarr=Radarr; sonarr=Sonarr; lidarr=Lidarr}}. `create` (safe) validates `^[a-z0-9-]+$` and skips existing tags. `rename` (safe) keeps references attached. `delete` (destructive) removes the tag from all items and rules; both report usage counts. Previews first; confirm to apply.',
+            'Creates, renames or deletes tags in {{and: radarr=Radarr; sonarr=Sonarr; lidarr=Lidarr}}. `create` (safe) validates `^[a-z0-9-]+$` and skips existing tags. `rename` (safe) keeps references attached and reports usage. `delete` (destructive) deletes an unused tag and refuses tags still in use. Previews first; confirm to apply.',
         inputSchema: ManageTagInput,
         target: { adapters, to: TARGET },
         operation: 'manage_tag',
@@ -386,23 +375,16 @@ export function registerManageTag(
             if (bound === undefined) throw new Error('manage_tag: the plan bound no tag action');
 
             if (bound.action === 'create') {
-                const created: Tag[] = [];
-                for (const label of bound.labels) {
-                    try {
-                        created.push(await adapter.createTag(label));
-                    } catch (err) {
-                        if (created.length === 0) throw err;
-                        const done = created.map(t => `${t.display} (id ${t.id})`).join(', ');
-                        const message = err instanceof Error ? err.message : String(err);
-                        throw new ServiceError(
-                            'UpstreamError',
-                            adapter.id,
-                            `created ${done}, then failed creating "${label}": ${message}`,
-                            {
-                                remedy: 'Already-created tags remain on the service. Call manage_tag again to create only the remaining labels.'
-                            }
-                        );
-                    }
+                let created: Tag[];
+                try {
+                    created = await createArrTagsInOrder(
+                        adapter,
+                        bound.labels,
+                        'Already-created tags remain on the service. Call manage_tag again to create only the remaining labels.'
+                    );
+                } catch (err) {
+                    context.library.invalidate();
+                    throw err;
                 }
                 return {
                     service: adapter.id,

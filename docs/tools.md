@@ -269,9 +269,9 @@ tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 55 | 138,763 bytes | 34,700 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,276 bytes | 23,600 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,279 bytes | 28,600 tokens |
+| Nothing configured yet | 55 | 138,766 bytes | 34,700 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,279 bytes | 23,600 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,282 bytes | 28,600 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -288,7 +288,7 @@ Four limits hold it there, each one asserted in `test/app.test.ts`:
   result carries, and cutting the parameter text that each tool repeated, took
   it from 130,045 bytes to 113,613; the nine qBittorrent and SABnzbd chores,
   the four adapters and tag/discover options from upstream 2.4 to 2.7,
-  `mark_history_failed` and `manage_tag` brought it to 138,763.
+  `mark_history_failed` and `manage_tag` brought it to 138,766.
 - **Nothing in it that does not apply to your stack.** The rest of this section
   is what that means.
 
@@ -3831,10 +3831,14 @@ handshake:
   to report current reference counts in the preview, and calls `PUT /tag/{id}`.
   All existing references remain attached to the tag id under the new label.
 - **`delete`** (destructive tier): identifies one existing tag by `id` or exact
-  `label`, reads `GET /tag/detail` to show how many movies, series, artists,
-  indexers, notifications, delay profiles, import lists, release profiles,
-  restrictions, download clients and auto-tags still reference it, binds those
-  counts into the confirmation token, and calls `DELETE /tag/{id}` on confirm.
+  `label` and reads `GET /tag/detail` to check reported references (movies,
+  series, artists, indexers, notifications, delay profiles, import lists,
+  release profiles, download clients and auto-tags). Upstream Radarr, Sonarr
+  and Lidarr refuse deleting tags still in use with HTTP 409, so `manage_tag`
+  refuses deletion in preview when `/tag/detail` reports any reference, and
+  translates upstream 409 conflicts (such as Lidarr root-folder default tags
+  omitted from `/tag/detail` or concurrent assignments) into a remedy. For an
+  unused tag, it previews and calls `DELETE /tag/{id}` on confirm.
 
 **Unverified live** (Radarr): `POST /api/v3/tag`, `PUT /api/v3/tag/{id}`, `DELETE /api/v3/tag/{id}` and `GET /api/v3/tag/detail`; built from the OpenAPI spec and tested against mocks.
 

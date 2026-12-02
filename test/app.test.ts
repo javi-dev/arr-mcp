@@ -430,8 +430,9 @@ describe('the advertised tool surface', () => {
      * `fix_profile` is here because the old minimum is put back only by hand.
      * `blocklist_media` is here for its `remove`, which Seerr carries out by
      * deleting the title's requests and issues; its `add` is safe tier.
-     * `manage_tag` is here for its `delete`, which strips the tag from every
-     * referencing item and rule; `create` and `rename` are safe tier.
+     * `manage_tag` is here for its `delete`, which permanently removes the tag
+     * id (recreating the label allocates a new id); `create` and `rename` are
+     * safe tier.
      * `update_media` is here for a Lidarr `metadata_profile`; every other
      * field is safe tier.
      *

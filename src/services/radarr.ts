@@ -351,7 +351,7 @@ export class RadarrAdapter
     }
 
     async updateMedia(id: string, opts: MediaUpdateOptions): Promise<MediaUpdateState> {
-        return updateArrMedia(this.http, this.id, 'movie', id, opts);
+        return updateArrMedia(this.http, this.id, 'movie', id, opts, () => this.libraryCache.clear());
     }
 
     /** Radarr resolves by TMDB id; a TVDB id will simply match nothing. */

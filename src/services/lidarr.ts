@@ -21,6 +21,7 @@ import { readArrWanted } from './arrWanted.ts';
 import { readSeedCriteria } from './arrSeedCriteria.ts';
 import { readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
 import { createArrTag, deleteArrTag, readArrTagDetails, renameArrTag } from './arrTags.ts';
+import { ArrUpdateReadbackError } from './arrUpdate.ts';
 import {
     type AddCandidate,
     type AddMediaOptions,
@@ -942,7 +943,12 @@ export class LidarrAdapter
         // The editor answers with the artists it updated. A build that answers
         // something else is read back rather than reported as every field cleared.
         const row = Array.isArray(updated) ? updated.find(a => a.id === artistId) : undefined;
-        return row === undefined ? this.readForUpdate(id) : this.#updateState(row);
+        if (row !== undefined) return this.#updateState(row);
+        try {
+            return await this.readForUpdate(id);
+        } catch (err) {
+            throw new ArrUpdateReadbackError(this.id, 'artist', artistId, err);
+        }
     }
 
     #updateState(raw: RawArtist): MediaUpdateState {

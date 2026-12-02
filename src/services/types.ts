@@ -2507,13 +2507,12 @@ export type TagUsage = {
     movies: number;
     series: number;
     artists: number;
+    indexers: number;
+    notifications: number;
     delayProfiles: number;
     importLists: number;
-    notifications: number;
     releaseProfiles: number;
-    restrictions: number;
     excludedReleaseProfiles: number;
-    indexers: number;
     downloadClients: number;
     autoTags: number;
     other: number;
