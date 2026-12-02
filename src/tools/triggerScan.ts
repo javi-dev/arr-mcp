@@ -217,6 +217,10 @@ export function registerTriggerScan(
         // instance is resolved here. Which capability the call needs depends
         // on `action` and `id`, and `plan` is where that is decided.
         service: ({ service, instance }) => resolveInstance(adapters, service, instance).id,
+        laneKey: ({ service, instance }) => {
+            const target = resolveInstance(adapters, service, instance);
+            return target.backendKey ?? target.id;
+        },
         operation: 'trigger_scan',
         tier: 'safe',
 

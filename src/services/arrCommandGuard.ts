@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ServiceError } from '../core/errors.ts';
 import type { ServiceHttp } from '../core/http.ts';
+import { SETTLED_COMMAND_STATUSES } from './arrCommands.ts';
 
 /**
- * Tracks *arr commands that arr-mcp has posted (`ManualImport` and
- * `RenameFiles` on Sonarr, `RetagFiles` on Lidarr), including commands whose
+ * Tracks *arr commands that arr-mcp posts (`ManualImport` and `RenameFiles` on
+ * Sonarr, `ManualImport` and `RetagFiles` on Lidarr), including commands whose
  * wait runs outside the instance's write lane (#30) and commands whose POST or
  * poll ended without a definitive terminal status.
  *
@@ -30,10 +31,18 @@ type GuardedArrTarget = {
 };
 
 type PendingArrCommandHandle = {
-    /** Call once the command reached a terminal status on the service. */
+    /** Attaches the command id once `POST /command` returns. */
+    setCommandId: (commandId: number | undefined) => void;
+    /** Call once the command reached a terminal status or a definitive pre-queue refusal. */
     markSettled: () => void;
-    /** Call if polling stopped without seeing a terminal status (timeout, error, or missing id). */
+    /** Call if polling stopped without seeing a terminal status, or for a fire-and-forget queued command. */
     markUnsettled: () => void;
+    /**
+     * Call when `POST /command` failed ambiguously (timeout, socket drop, or
+     * gateway timeout) or returned no command id, so an immediately empty
+     * `/command` list does not drop the guard before the server queues it.
+     */
+    markAmbiguousPost: () => void;
 };
 
 type RawCommandRow = {
@@ -45,6 +54,7 @@ type RawCommandRow = {
 };
 
 type LiveState = 'active' | 'settled' | 'unknown';
+type ProbeResult = { state: LiveState; matchedId?: number };
 
 type PendingEntry = {
     service: string;
@@ -52,9 +62,23 @@ type PendingEntry = {
     itemId: string;
     commandName: GuardedArrCommandName;
     commandId: number | undefined;
-    state: 'active' | 'unsettled';
+    state: 'active' | 'unsettled' | 'ambiguous_post';
+    graceUntil: number | undefined;
     http: ServiceHttp;
 };
+
+/**
+ * How long an ambiguous `POST /command` stays guarded even if `GET /command`
+ * returns no matching row yet (e.g. a reverse proxy timed out while the
+ * request was still being queued by the *arr).
+ */
+export const AMBIGUOUS_POST_GRACE_MS = 30_000;
+
+/**
+ * HTTP status codes where an upstream proxy or gateway may have cut the
+ * connection while the backend service is still executing the request.
+ */
+const AMBIGUOUS_HTTP_STATUSES = new Set([408, 502, 504, 522, 524]);
 
 const guardScopeStorage = new AsyncLocalStorage<object>();
 const httpByOwner = new WeakMap<object, ServiceHttp>();
@@ -83,12 +107,18 @@ export function registerArrGuardHttp(owner: object, http: ServiceHttp): void {
 }
 
 /**
- * True when an error gave no HTTP status from the service (timeout, socket
- * drop, or transport abort), so a request that already left the process may
- * still be running on the server.
+ * True when an error leaves the backend's execution state ambiguous: a request
+ * that reached the transport and ended with a timeout, socket drop, or gateway
+ * timeout (`408`/`502`/`504`/`522`/`524`). Preflight errors where nothing
+ * reached the server (circuit breaker open, DNS failure, connection refused,
+ * TLS handshake failure) and definitive backend HTTP responses return false.
  */
-export const isAmbiguousTransportError = (err: unknown): boolean =>
-    !(err instanceof ServiceError && err.status !== undefined);
+export const isAmbiguousTransportError = (err: unknown): boolean => {
+    if (!(err instanceof ServiceError)) return false;
+    if (err.preflight === true) return false;
+    if (err.status !== undefined) return AMBIGUOUS_HTTP_STATUSES.has(err.status);
+    return err.kind === 'Timeout' || err.kind === 'Unreachable';
+};
 
 /** Normalizes positive integer ids so "05" and "5" share one guard slot. */
 function normalizeItemId(raw: string): string {
@@ -122,63 +152,94 @@ function deleteEntry(scope: object, backend: string, key: string, entry: Pending
     if (table?.size === 0) byBackend?.delete(backend);
 }
 
+/**
+ * Uses the same explicit terminal-status allowlist as `awaitArrCommand` so an
+ * unrecognized or blank status never clears a guard while the poller would
+ * still treat it as unresolved.
+ */
+function classifyCommandStatus(raw: string | undefined): LiveState {
+    const status = (raw ?? '').trim().toLowerCase();
+    if (status === 'queued' || status === 'started') return 'active';
+    if (SETTLED_COMMAND_STATUSES.has(status)) return 'settled';
+    return 'unknown';
+}
+
+function rowTargetsItem(
+    row: RawCommandRow,
+    kind: GuardedArrKind,
+    commandName: GuardedArrCommandName,
+    wantedId: number
+): boolean {
+    if (row.name !== commandName && row.commandName !== commandName) return false;
+    if (commandName === 'ManualImport' && Array.isArray(row.body?.files)) {
+        const idField = kind === 'series' ? 'seriesId' : 'artistId';
+        const fileIds = row.body.files
+            .map(f => (f as Record<string, unknown> | null)?.[idField])
+            .filter((v): v is number => typeof v === 'number');
+        if (fileIds.length > 0 && Number.isInteger(wantedId) && wantedId > 0) {
+            return fileIds.includes(wantedId);
+        }
+        return true;
+    }
+    const idField = kind === 'series' ? 'seriesId' : 'artistId';
+    const bodyId = row.body?.[idField];
+    if (typeof bodyId === 'number' && Number.isInteger(wantedId) && wantedId > 0) {
+        return bodyId === wantedId;
+    }
+    // No target id on the command row: stay conservative while a matching command exists.
+    return true;
+}
+
 async function probeLiveCommand(
     http: ServiceHttp,
     kind: GuardedArrKind,
     itemId: string,
     commandName: GuardedArrCommandName,
     commandId: number | undefined
-): Promise<LiveState> {
+): Promise<ProbeResult> {
     if (commandId !== undefined) {
         try {
             const row = await http.get<RawCommandRow>(`${http.apiRoot}/command/${commandId}`);
-            const status = (row.status ?? '').trim().toLowerCase();
-            if (status === '') return 'unknown';
-            if (status === 'queued' || status === 'started') return 'active';
-            return 'settled';
+            return { state: classifyCommandStatus(row.status) };
         } catch (err) {
             // A 404 means the *arr already pruned the finished command row.
-            if (err instanceof ServiceError && err.kind === 'NotFound') return 'settled';
-            return 'unknown';
+            if (err instanceof ServiceError && err.kind === 'NotFound') return { state: 'settled' };
+            return { state: 'unknown' };
         }
     }
 
     try {
         const rows = await http.get<RawCommandRow[]>(`${http.apiRoot}/command`);
-        if (!Array.isArray(rows)) return 'unknown';
+        if (!Array.isArray(rows)) return { state: 'unknown' };
         const wantedId = Number(itemId);
-        const idField = kind === 'series' ? 'seriesId' : 'artistId';
-        const matchingActive = rows.some(row => {
-            if (row.name !== commandName && row.commandName !== commandName) return false;
-            const status = (row.status ?? '').trim().toLowerCase();
-            if (status !== '' && status !== 'queued' && status !== 'started') return false;
-            if (commandName === 'ManualImport' && Array.isArray(row.body?.files)) {
-                const fileIds = row.body.files
-                    .map(f => (f as { seriesId?: unknown } | null)?.seriesId)
-                    .filter((v): v is number => typeof v === 'number');
-                if (fileIds.length > 0 && Number.isInteger(wantedId) && wantedId > 0) {
-                    return fileIds.includes(wantedId);
-                }
-                return true;
+        let sawUnknown = false;
+        for (const row of rows) {
+            if (!rowTargetsItem(row, kind, commandName, wantedId)) continue;
+            const status = classifyCommandStatus(row.status);
+            if (status === 'active') {
+                const id = typeof row.id === 'number' && Number.isInteger(row.id) && row.id > 0 ? row.id : undefined;
+                return id === undefined ? { state: 'active' } : { state: 'active', matchedId: id };
             }
-            const bodyId = row.body?.[idField];
-            if (typeof bodyId === 'number' && Number.isInteger(wantedId) && wantedId > 0) {
-                return bodyId === wantedId;
-            }
-            // No target id on the command row: stay conservative while a matching command is active.
-            return true;
-        });
-        return matchingActive ? 'active' : 'settled';
+            if (status === 'unknown') sawUnknown = true;
+        }
+        return { state: sawUnknown ? 'unknown' : 'settled' };
     } catch {
-        return 'unknown';
+        return { state: 'unknown' };
     }
 }
 
-function addEntry(
+/**
+ * Registers a pending *arr command before `POST /command` is sent (so aliases
+ * or concurrent plans cannot race between check and POST) and keeps it active
+ * across the command wait. Any conflicting plan on the same backend for
+ * `(kind, itemId)` is refused until `markSettled()` runs, or (after
+ * `markUnsettled()` / `markAmbiguousPost()`) until the service reports the
+ * command has reached a known terminal status.
+ */
+export function registerPendingArrCommand(
     owner: object,
     http: ServiceHttp,
-    opts: GuardedArrTarget & { commandName: GuardedArrCommandName; commandId: number | undefined },
-    initialState: 'active' | 'unsettled'
+    opts: GuardedArrTarget & { commandName: GuardedArrCommandName; commandId?: number | undefined }
 ): PendingArrCommandHandle {
     const scope = guardScopeStorage.getStore() ?? owner;
     const backend = ownerBackendKey(owner, opts.service);
@@ -207,48 +268,30 @@ function addEntry(
         itemId,
         commandName: opts.commandName,
         commandId: opts.commandId,
-        state: initialState,
+        state: 'active',
+        graceUntil: undefined,
         http
     };
     entries.add(entry);
 
+    const stillPresent = (): boolean => pendingByScope.get(scope)?.get(backend)?.get(key)?.has(entry) === true;
+
     return {
+        setCommandId: (commandId: number | undefined) => {
+            if (stillPresent()) entry.commandId = commandId;
+        },
         markSettled: () => deleteEntry(scope, backend, key, entry),
         markUnsettled: () => {
-            if (pendingByScope.get(scope)?.get(backend)?.get(key)?.has(entry) === true) {
-                entry.state = 'unsettled';
-            }
+            if (!stillPresent()) return;
+            entry.state = 'unsettled';
+            entry.graceUntil = undefined;
+        },
+        markAmbiguousPost: () => {
+            if (!stillPresent()) return;
+            entry.state = 'ambiguous_post';
+            entry.graceUntil = performance.now() + AMBIGUOUS_POST_GRACE_MS;
         }
     };
-}
-
-/**
- * Registers a posted *arr command before the instance's write lane is released
- * (or while an in-lane command is awaited). Any conflicting plan on the same
- * backend for `(kind, itemId)` is refused until `markSettled()` runs, or
- * (after `markUnsettled()`) until the service reports the command is no longer
- * queued or started.
- */
-export function registerPendingArrCommand(
-    owner: object,
-    http: ServiceHttp,
-    opts: GuardedArrTarget & { commandName: GuardedArrCommandName; commandId: number | undefined }
-): PendingArrCommandHandle {
-    return addEntry(owner, http, opts, 'active');
-}
-
-/**
- * Registers an unsettled guard when posting a command failed with an ambiguous
- * transport error (timeout or connection drop), because the server may still
- * have queued the command. Subsequent conflicting plans probe `/command` to
- * confirm no matching command is queued or started before proceeding.
- */
-export function registerUnsettledArrCommand(
-    owner: object,
-    http: ServiceHttp,
-    opts: GuardedArrTarget & { commandName: GuardedArrCommandName }
-): void {
-    addEntry(owner, http, { ...opts, commandId: undefined }, 'unsettled');
 }
 
 async function verifyEntriesClear(
@@ -262,9 +305,9 @@ async function verifyEntriesClear(
     const liveHttp = httpByOwner.get(owner);
     for (const entry of [...entries]) {
         const svc = serviceLabel ?? entry.service;
-        const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
-        const activeError = () =>
-            new ServiceError(
+        const activeError = () => {
+            const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
+            return new ServiceError(
                 'UpstreamError',
                 svc,
                 `${svc} still has a ${entry.commandName} command${idPart} queued or running for ${entry.kind} ${entry.itemId}`,
@@ -272,30 +315,51 @@ async function verifyEntriesClear(
                     remedy: `Wait for ${entry.commandName}${idPart} to finish (get_stack_health's \`commands\` shows when it ends), then try again.`
                 }
             );
+        };
+        const unknownError = () => {
+            const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
+            return new ServiceError(
+                'UpstreamError',
+                svc,
+                `${svc} queued a ${entry.commandName} command${idPart} for ${entry.kind} ${entry.itemId}, and arr-mcp could not confirm whether it has finished`,
+                {
+                    remedy: `Check get_stack_health's \`commands\` on ${svc} to make sure ${entry.commandName}${idPart} has finished, then try again.`
+                }
+            );
+        };
 
         if (entry.state === 'active') throw activeError();
 
-        const live = await probeLiveCommand(
+        const probe = await probeLiveCommand(
             liveHttp ?? entry.http,
             entry.kind,
             entry.itemId,
             entry.commandName,
             entry.commandId
         );
-        if (live === 'settled') {
+
+        if (probe.state === 'active') {
+            if (entry.state === 'ambiguous_post' && probe.matchedId !== undefined) {
+                // Reconcile the ambiguous POST to the real server-assigned command id.
+                entry.commandId = probe.matchedId;
+                entry.state = 'unsettled';
+                entry.graceUntil = undefined;
+            }
+            throw activeError();
+        }
+
+        if (probe.state === 'settled') {
+            if (entry.state === 'ambiguous_post' && performance.now() < (entry.graceUntil ?? 0)) {
+                // Do not drop an ambiguous POST on an empty `/command` list before the
+                // acceptance grace window has passed: the request may still be reaching
+                // the server's queue.
+                throw unknownError();
+            }
             deleteEntry(scope, backend, key, entry);
             continue;
         }
-        if (live === 'active') throw activeError();
 
-        throw new ServiceError(
-            'UpstreamError',
-            svc,
-            `${svc} queued a ${entry.commandName} command${idPart} for ${entry.kind} ${entry.itemId}, and arr-mcp could not confirm whether it has finished`,
-            {
-                remedy: `Check get_stack_health's \`commands\` on ${svc} to make sure ${entry.commandName}${idPart} has finished, then try again.`
-            }
-        );
+        throw unknownError();
     }
 }
 
@@ -314,8 +378,8 @@ export async function assertNoPendingArrCommand(owner: object, target: GuardedAr
 }
 
 /**
- * Refuses a server-wide operation (such as a rotated episode remap that
- * temporarily edits Sonarr's naming format) while any arr-mcp command on the
+ * Refuses a server-wide operation (such as an episode remap that may
+ * temporarily edit Sonarr's naming format) while any arr-mcp command on the
  * same backend is still queued or started.
  */
 export async function assertNoPendingArrCommandsForBackend(owner: object, service: string): Promise<void> {

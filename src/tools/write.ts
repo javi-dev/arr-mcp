@@ -86,6 +86,12 @@ type Routing<Schema extends z.ZodObject, Adapter> =
            * enabling one service would quietly enable the other.
            */
           service: string | ((args: z.infer<Schema>) => string);
+          /**
+           * Optional concurrency-lane key (such as an adapter's normalized
+           * backend URL) when two instance ids may point at the same server.
+           * Permissions, tokens and audit rows stay keyed by `service`.
+           */
+          laneKey?: (args: z.infer<Schema>) => string;
           target?: never;
       }
     | {
@@ -104,22 +110,27 @@ const LANE_ENTERED: unique symbol = Symbol('laneEntered');
 /** Opaque proof that `prepareConfirm` entered the instance's write lane via `enter`. */
 export type LaneEntered = { readonly [LANE_ENTERED]: ToolReply | (() => Promise<ToolReply>) };
 
+type InLaneGuardVerdict =
+    | { ok: true; release?: () => void }
+    | { ok: false; retry: true }
+    | { ok: false; error: Error };
+
 /** Context handed to `prepareConfirm` before a confirmed write enters its instance's lane. */
 export type PrepareConfirmContext<Prepared> = {
     /** The request's cancellation signal, when the transport provides one. */
     signal: AbortSignal | undefined;
     /**
      * Enters the instance's write lane, runs `plan` with `prepared`, checks the
-     * token and runs `apply`. Call once. When `around` is supplied, it runs
-     * inside the lane around `run` (which executes `plan`, token check and
-     * `apply`, optionally with a refreshed `prepared` value), so a tool can
-     * acquire a narrower guard after owning the lane instead of holding it
-     * across the lane wait.
+     * token and runs `apply`. With a non-blocking `guard`, that check runs
+     * inside the lane before `plan`: `{ ok: false, retry: true }` releases the
+     * lane without spending the token so `prepareConfirm` can re-prepare and
+     * call `enter` again, while `{ ok: true, release }` holds the guard across
+     * `plan`, token check and `apply` and releases it before `afterWrite`.
      */
-    enter: (
-        prepared: Prepared,
-        around?: (run: (nextPrepared?: Prepared) => Promise<LaneEntered>) => Promise<LaneEntered>
-    ) => Promise<LaneEntered>;
+    enter: {
+        (prepared: Prepared): Promise<LaneEntered>;
+        (prepared: Prepared, guard: () => InLaneGuardVerdict): Promise<LaneEntered | undefined>;
+    };
     /** Builds the standard unspent-token refusal and logs it as denied, for cancellation or wait timeouts before `enter`. */
     unspent: (detail: string, when?: string) => Error;
 };
@@ -635,7 +646,8 @@ function scrubbedError(err: unknown): unknown {
             ...(remedy === undefined ? {} : { remedy }),
             ...(err.cause === undefined ? {} : { cause: err.cause }),
             ...(err.reason === undefined ? {} : { reason: err.reason }),
-            ...(err.status === undefined ? {} : { status: err.status })
+            ...(err.status === undefined ? {} : { status: err.status }),
+            ...(err.preflight === undefined ? {} : { preflight: err.preflight })
         });
         // The original's frames, so a log still shows where it was thrown.
         const stack = restacked(err.stack, err.message, rebuilt.message);
@@ -751,6 +763,7 @@ export function registerWriteTool<
             deny(named, rawTarget(args), err instanceof Error ? err.message : String(err));
         };
         let service: string;
+        let lane: string;
         let adapter: Adapter & ServiceAdapter;
         if (spec.target !== undefined) {
             const { service: type, instance } = args as { service: ServiceId; instance?: string };
@@ -762,9 +775,11 @@ export function registerWriteTool<
                 throw err;
             }
             service = adapter.id;
+            lane = adapter.backendKey ?? service;
         } else {
             try {
                 service = typeof spec.service === 'function' ? spec.service(args) : spec.service;
+                lane = spec.laneKey?.(args) ?? service;
             } catch (err) {
                 // A router resolves the instance, so its refusal is the
                 // `target` refusal above by another route.
@@ -799,18 +814,18 @@ export function registerWriteTool<
             );
         }
 
-        // This confirmation's place in its instance's count, taken in the lane once it is accepted.
+        // This confirmation's place in its backend's count, taken in the lane once it is accepted.
         let counted = 0;
         const accepted = (): void => {
-            if (presented !== undefined && !dryRun) counted = countConfirmation(service);
+            if (presented !== undefined && !dryRun) counted = countConfirmation(lane);
         };
         // A no-op needs no token, so without one it is the request as made and
         // counts too. Not a dry run, which asked only what would happen, and
         // not a request its caller cancelled while it was being planned.
         const acceptedNoop = (noopRecord: AcceptedNoop): void => {
             if (dryRun || signal?.aborted === true) return;
-            counted = countConfirmation(service);
-            const listeners = noopListeners.get(service);
+            counted = countConfirmation(lane);
+            const listeners = noopListeners.get(lane);
             if (listeners !== undefined) {
                 for (const notify of listeners) notify(noopRecord);
             }
@@ -826,28 +841,28 @@ export function registerWriteTool<
                 }) => Promise<T>
             ): Promise<T> => {
                 if (signal?.aborted === true) throw new Error('the request was cancelled before this change was sent');
-                const turn = await inLane(service, signal, async () => {
+                const turn = await inLane(lane, signal, async () => {
                     const seenNoops: AcceptedNoop[] = [];
                     let sealed = false;
                     const listener = (noop: AcceptedNoop): void => {
                         seenNoops.push(noop);
                     };
-                    let set = noopListeners.get(service);
+                    let set = noopListeners.get(lane);
                     if (set === undefined) {
                         set = new Set();
-                        noopListeners.set(service, set);
+                        noopListeners.set(lane, set);
                     }
                     set.add(listener);
                     try {
                         return await call({
-                            overtaken: () => confirmations.get(service) !== counted,
+                            overtaken: () => confirmations.get(lane) !== counted,
                             cancelled: () => signal?.aborted === true,
                             acceptedNoops: opts => {
                                 if (opts?.seal !== undefined && opts.seal !== false && !sealed) {
                                     sealed = true;
-                                    const gen = bumpWriteGeneration(service);
+                                    const gen = bumpWriteGeneration(lane);
                                     if (typeof opts.seal === 'object' && opts.seal.started !== undefined) {
-                                        recordStartedSeal(service, gen, opts.seal.started);
+                                        recordStartedSeal(lane, gen, opts.seal.started);
                                     }
                                 }
                                 return seenNoops;
@@ -855,8 +870,8 @@ export function registerWriteTool<
                         });
                     } finally {
                         set.delete(listener);
-                        if (set.size === 0) noopListeners.delete(service);
-                        if (!sealed) bumpWriteGeneration(service);
+                        if (set.size === 0) noopListeners.delete(lane);
+                        if (!sealed) bumpWriteGeneration(lane);
                         // Before the lane is handed on, as after `apply`.
                         library.invalidate();
                     }
@@ -886,7 +901,7 @@ export function registerWriteTool<
         };
 
         const proceed = async (prepared?: Prepared): Promise<ToolReply | (() => Promise<ToolReply>)> => {
-            const initialGen = presented === undefined && !dryRun ? (writeGenerations.get(service) ?? 0) : undefined;
+            const initialGen = presented === undefined && !dryRun ? (writeGenerations.get(lane) ?? 0) : undefined;
             let genBefore = initialGen;
             let plan: WritePlan<Bound>;
             try {
@@ -897,18 +912,18 @@ export function registerWriteTool<
                 // Re-check after each re-plan (bounded) so an earlier bump cannot spend
                 // the check before a later start seals.
                 for (let tries = 0; tries < 3 && genBefore !== undefined && plan.noop === true && signal?.aborted !== true; tries += 1) {
-                    const genNow = writeGenerations.get(service) ?? 0;
+                    const genNow = writeGenerations.get(lane) ?? 0;
                     if (genNow === genBefore) break;
                     genBefore = genNow;
                     plan = await spec.plan(args, adapter, prepared);
                 }
                 if (genBefore !== undefined && initialGen !== undefined && plan.noop === true && signal?.aborted !== true) {
-                    if ((writeGenerations.get(service) ?? 0) !== genBefore) {
+                    if ((writeGenerations.get(lane) ?? 0) !== genBefore) {
                         throw new Error(
                             `${service} was still changing while this request was being planned. Call ${spec.name} again once the other writes to ${service} finish.`
                         );
                     }
-                    if (overlapsStartedSeal(service, initialGen, spec.name, plan.args ?? {})) {
+                    if (overlapsStartedSeal(lane, initialGen, spec.name, plan.args ?? {})) {
                         throw new Error(
                             `Cannot confirm whether this is already paused: a start on ${service} just finished while this request was being planned and ${service} may not have refreshed its state yet. Call ${spec.name} again shortly.`
                         );
@@ -1119,7 +1134,7 @@ export function registerWriteTool<
                 failed(err);
                 throw err;
             }
-            bumpWriteGeneration(service);
+            bumpWriteGeneration(lane);
             // The change has been made, so a write let in while `afterWrite`
             // runs must not plan against a snapshot from before it.
             if (spec.afterWrite !== undefined) library.invalidate();
@@ -1187,10 +1202,10 @@ export function registerWriteTool<
         if (presented === undefined || dryRun) return finish(await proceed());
         if (signal?.aborted === true) throw unspent(rawTarget(args), 'the request was cancelled before this write started');
         const enterInLane = async (prepared?: Prepared): Promise<ToolReply | (() => Promise<ToolReply>)> => {
-            // A confirm call holds its instance's lane from the plan's reads to the
+            // A confirm call holds its backend's lane from the plan's reads to the
             // end of its apply, so the state its token is checked against is still
             // the state it writes over. Everything else runs at once.
-            const turn = await inLane(service, signal, () => proceed(prepared));
+            const turn = await inLane(lane, signal, () => proceed(prepared));
             if (turn.ran) return turn.value;
             throw unspent(
                 rawTarget(args),
@@ -1204,31 +1219,45 @@ export function registerWriteTool<
             let entered = false;
             let ranProceed = false;
             let enteredReply: ToolReply | (() => Promise<ToolReply>) | undefined;
-            const enter: PrepareConfirmContext<Prepared>['enter'] = async (prepared, around) => {
+            const enter = (async (
+                prepared: Prepared,
+                guard?: () => InLaneGuardVerdict
+            ): Promise<LaneEntered | undefined> => {
                 if (entered) throw new Error(`${spec.name} prepareConfirm called enter more than once`);
-                entered = true;
                 if (signal?.aborted === true) {
                     throw unspent(rawTarget(args), 'the request was cancelled while this write was being prepared');
                 }
-                const turn = await inLane(service, signal, async () => {
-                    const run = async (nextPrepared: Prepared = prepared): Promise<LaneEntered> => {
-                        if (ranProceed) throw new Error(`${spec.name} prepareConfirm called run more than once`);
-                        ranProceed = true;
-                        const reply = await proceed(nextPrepared);
-                        enteredReply = reply;
-                        return { [LANE_ENTERED]: reply };
-                    };
-                    return around === undefined ? run(prepared) : around(run);
+                const turn = await inLane(lane, signal, async () => {
+                    let releaseGuard: (() => void) | undefined;
+                    if (guard !== undefined) {
+                        const verdict = guard();
+                        if (!verdict.ok) {
+                            if ('retry' in verdict) return { retry: true as const };
+                            throw verdict.error;
+                        }
+                        releaseGuard = verdict.release;
+                    }
+                    ranProceed = true;
+                    try {
+                        return { retry: false as const, reply: await proceed(prepared) };
+                    } finally {
+                        releaseGuard?.();
+                    }
                 });
-                if (turn.ran) return turn.value;
-                throw unspent(
-                    rawTarget(args),
-                    turn.why === 'busy'
-                        ? `another confirmed write to ${service} was still running after ${LANE_WAIT_MS / 1000} seconds`
-                        : `the request was cancelled while it waited for another confirmed write to ${service} to finish`,
-                    ' once that write has finished'
-                );
-            };
+                if (!turn.ran) {
+                    throw unspent(
+                        rawTarget(args),
+                        turn.why === 'busy'
+                            ? `another confirmed write to ${service} was still running after ${LANE_WAIT_MS / 1000} seconds`
+                            : `the request was cancelled while it waited for another confirmed write to ${service} to finish`,
+                        ' once that write has finished'
+                    );
+                }
+                if (turn.value.retry) return undefined;
+                entered = true;
+                enteredReply = turn.value.reply;
+                return { [LANE_ENTERED]: turn.value.reply };
+            }) as PrepareConfirmContext<Prepared>['enter'];
             let result: LaneEntered;
             try {
                 result = await spec.prepareConfirm(args, adapter, {

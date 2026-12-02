@@ -401,6 +401,13 @@ export function registerGrabRelease(
             magnet === undefined
                 ? findAdapter(adapters, service, instance).id
                 : findClient(adapters, service, instance).id,
+        laneKey: ({ service, instance, magnet }) => {
+            const target =
+                magnet === undefined
+                    ? findAdapter(adapters, service, instance)
+                    : findClient(adapters, service, instance);
+            return target.backendKey ?? target.id;
+        },
         operation: 'grab_release',
         tier: 'safe',
         crossCheck: 'acquire',
@@ -423,59 +430,72 @@ export function registerGrabRelease(
             const arrType = adapter.type;
             const cacheKey = adapter.backendKey ?? adapter.id;
             const guard = beginArrGrab(cacheKey);
+            const MAX_LANE_RETRIES = 3;
             const ambiguousError = (): Error =>
                 ctx.unspent(
                     `another release search on ${adapter.id} ended without a definitive response and may still be writing the release cache`,
                     ' once that search window has passed'
                 );
 
+            // Compute scope upfront when possible so an open ambiguity window
+            // refuses immediately without spending a 120s indexer sweep first.
+            const initialScope =
+                args.id !== undefined
+                    ? arrReleaseScopeKey(arrType, {
+                          id: args.id,
+                          ...(args.season === undefined ? {} : { season: args.season }),
+                          ...(args.episode === undefined ? {} : { episode: args.episode }),
+                          ...(args.album === undefined ? {} : { album: args.album })
+                      })
+                    : undefined;
+
             return runWithReleaseSearchSignal(ctx.signal, async () => {
                 try {
+                    if (initialScope !== undefined && guard.hasAmbiguousSearch(initialScope)) {
+                        throw ambiguousError();
+                    }
                     let prepared = await buildGrabPlan(args);
                     if (ctx.signal?.aborted === true) {
                         throw ctx.unspent('the request was cancelled while searching for releases');
                     }
-                    const scope = arrReleaseScopeKey(arrType, {
-                        id: args.id ?? '',
-                        ...(args.season === undefined ? {} : { season: args.season }),
-                        ...(args.episode === undefined ? {} : { episode: args.episode }),
-                        ...(args.album === undefined ? {} : { album: args.album })
-                    });
+                    const scope =
+                        initialScope ??
+                        arrReleaseScopeKey(arrType, {
+                            id: args.id ?? '',
+                            ...(args.season === undefined ? {} : { season: args.season }),
+                            ...(args.episode === undefined ? {} : { episode: args.episode }),
+                            ...(args.album === undefined ? {} : { album: args.album })
+                        });
                     if (guard.hasAmbiguousSearch(scope)) {
                         throw ambiguousError();
                     }
 
-                    // Enter the write lane first without holding the exclusive
-                    // release-cache lock, so `get_releases` stays unblocked while
-                    // this grab waits for the lane. Once inside the lane, acquire
-                    // exclusive access (strict lock order: writeLane -> exclusive,
-                    // preventing deadlock and multi-grab livelock), re-search if
-                    // another scope overwrote `(indexerId, guid)`, and POST.
-                    return await ctx.enter(prepared, async run => {
-                        if (guard.hasAmbiguousSearch(scope)) {
-                            throw ambiguousError();
-                        }
-                        const exclusive = await guard.withExclusive(ctx.signal, async () => {
+                    const needsRefresh = (): boolean => {
+                        const chosenGuid = prepared.args?.guid;
+                        const chosenIndexer = prepared.args?.indexerId;
+                        return (
+                            typeof chosenGuid === 'string' &&
+                            typeof chosenIndexer === 'number' &&
+                            guard.wasOverwritten(scope, chosenIndexer, chosenGuid)
+                        );
+                    };
+
+                    const drainAndRefresh = async (): Promise<void> => {
+                        const exclusive = await guard.withExclusive(scope, ctx.signal, async () => {
                             if (guard.hasAmbiguousSearch(scope)) {
                                 throw ambiguousError();
                             }
-                            const chosenGuid = prepared.args?.guid;
-                            const chosenIndexer = prepared.args?.indexerId;
-                            if (
-                                typeof chosenGuid === 'string' &&
-                                typeof chosenIndexer === 'number' &&
-                                guard.wasOverwritten(scope, chosenIndexer, chosenGuid)
-                            ) {
+                            if (needsRefresh()) {
                                 // Another search for a different item may have overwritten
                                 // this release in the *arr cache. Re-run the search
-                                // exclusively so the POST grabs against this item's mapping.
+                                // exclusively while still outside the write lane so
+                                // unrelated writes do not wait on indexer sweeps.
                                 guard.markRefreshed();
                                 prepared = await buildGrabPlan(args);
                                 if (ctx.signal?.aborted === true) {
                                     throw ctx.unspent('the request was cancelled while re-verifying the release');
                                 }
                             }
-                            return run(prepared);
                         });
                         if (!exclusive.acquired) {
                             throw ctx.unspent(
@@ -485,8 +505,61 @@ export function registerGrabRelease(
                                 ' once that search has finished'
                             );
                         }
-                        return exclusive.value;
+                    };
+
+                    // Serialize only the finalize phase between grabs on this backend
+                    // (never blocking `get_releases` or non-grab writes): draining
+                    // active other-scope searches and any overwrite re-search run
+                    // outside `writeLane`, then `writeLane` acquires exclusive
+                    // non-blockingly only across token check + `POST /release`.
+                    const turn = await guard.withGrabTurn(ctx.signal, async () => {
+                        for (let attempt = 0; attempt <= MAX_LANE_RETRIES; attempt++) {
+                            if (guard.hasAmbiguousSearch(scope)) {
+                                throw ambiguousError();
+                            }
+                            if (attempt > 0 || guard.hasOtherActiveSearches(scope) || needsRefresh()) {
+                                await drainAndRefresh();
+                            }
+                            if (guard.hasAmbiguousSearch(scope)) {
+                                throw ambiguousError();
+                            }
+
+                            const entered = await ctx.enter(prepared, () => {
+                                if (guard.hasAmbiguousSearch(scope)) {
+                                    return { ok: false, error: ambiguousError() };
+                                }
+                                const releaseExclusive = guard.tryAcquireExclusive(scope);
+                                if (releaseExclusive === undefined) {
+                                    return { ok: false, retry: true };
+                                }
+                                if (guard.hasAmbiguousSearch(scope)) {
+                                    releaseExclusive();
+                                    return { ok: false, error: ambiguousError() };
+                                }
+                                if (needsRefresh()) {
+                                    releaseExclusive();
+                                    return { ok: false, retry: true };
+                                }
+                                return { ok: true, release: releaseExclusive };
+                            });
+                            if (entered !== undefined) return entered;
+                        }
+
+                        throw ctx.unspent(
+                            `concurrent release searches on ${adapter.id} kept updating the release cache while this grab waited for the write lane`,
+                            ' once those searches settle'
+                        );
                     });
+
+                    if (!turn.acquired) {
+                        throw ctx.unspent(
+                            turn.why === 'timeout'
+                                ? `another release grab on ${adapter.id} was still running after ${RELEASE_SEARCH_TIMEOUT_MS / 1000} seconds`
+                                : `the request was cancelled while waiting for another release grab on ${adapter.id} to finish`,
+                            ' once that grab has finished'
+                        );
+                    }
+                    return turn.value;
                 } finally {
                     guard.finish();
                 }

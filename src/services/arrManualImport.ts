@@ -3,7 +3,7 @@ import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import type { ArrKind } from '../core/resolver.ts';
 import { arrItemId, awaitArrCommand, postArrCommand, renamedCount } from './arrCommands.ts';
-import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
+import { assertNoPendingArrCommand, isAmbiguousTransportError, registerPendingArrCommand } from './arrCommandGuard.ts';
 import { startRenameThroughTemporaryFormat } from './arrRename.ts';
 import { readArrQueue } from './arrQueue.ts';
 import { usenetRerun } from './arrRecord.ts';
@@ -590,7 +590,9 @@ export async function runArrManualImport(
     resource: ArrKind,
     downloadId: string,
     mapping?: ImportMapping[],
-    paths?: string[]
+    paths?: string[],
+    expectedTargets?: readonly { path: string; matchedId: number }[],
+    owner: object = http
 ): Promise<CommandHandle> {
     const { raw, judged, candidates } = await readCandidates(http, service, resource, downloadId, mapping);
 
@@ -631,42 +633,102 @@ export async function runArrManualImport(
         importable = importable.filter(r => r.path !== undefined && wanted.has(r.path));
     }
 
-    if (resource === 'artist') {
-        // Lidarr's `ManualImportFile`: artist, album, the release the matcher
-        // chose and its tracks, echoed as Lidarr reported them.
-        const music = importable.map(r => ({
-            path: r.path,
-            artistId: r.artist?.id,
-            albumId: r.album?.id,
-            albumReleaseId: r.albumReleaseId,
-            trackIds: trackIdsOf(r),
-            ...(r.quality === undefined ? {} : { quality: r.quality }),
-            ...(r.indexerFlags === undefined ? {} : { indexerFlags: r.indexerFlags }),
-            downloadId,
-            disableReleaseSwitching: r.disableReleaseSwitching ?? false
-        }));
-        return postArrCommand(http, service, { name: 'ManualImport', importMode: 'auto', replaceExistingFiles: false, files: music });
+    const matchedIdOf = (r: RawCandidate): number | undefined =>
+        resource === 'movie' ? r.movie?.id : resource === 'artist' ? r.artist?.id : r.series?.id;
+
+    if (expectedTargets !== undefined) {
+        const expectedByPath = new Map(expectedTargets.map(t => [t.path, t.matchedId]));
+        const changed = importable.filter(r => r.path === undefined || expectedByPath.get(r.path) !== matchedIdOf(r));
+        if (changed.length > 0) {
+            throw new ServiceError(
+                'UpstreamError',
+                service,
+                `${service}'s matched target for ${changed.length} file(s) in ${downloadId} changed since the preview`,
+                { remedy: 'Preview the import again and confirm the new token.' }
+            );
+        }
     }
 
-    const files = importable.map(r => ({
-        path: r.path,
-        ...(resource === 'movie'
-            ? { movieId: r.movie?.id }
-            : {
-                  seriesId: r.series?.id,
-                  ...(r.seasonNumber === null || r.seasonNumber === undefined ? {} : { seasonNumber: r.seasonNumber }),
-                  episodeIds: (r.episodes ?? []).map(e => e.id)
-              }),
-        // Echoed back exactly as reported. A quality this code invented is a
-        // file that imports as something it is not.
-        ...(r.quality === undefined ? {} : { quality: r.quality }),
-        ...(r.languages === undefined ? {} : { languages: r.languages }),
-        ...(r.releaseGroup === null || r.releaseGroup === undefined ? {} : { releaseGroup: r.releaseGroup }),
-        ...(r.indexerFlags === undefined ? {} : { indexerFlags: r.indexerFlags }),
-        downloadId
-    }));
+    const guardedTargetIds =
+        resource === 'series' || resource === 'artist'
+            ? [...new Set(importable.map(matchedIdOf).filter((id): id is number => typeof id === 'number' && id > 0))]
+            : [];
+    if (resource === 'series' || resource === 'artist') {
+        for (const targetId of guardedTargetIds) {
+            await assertNoPendingArrCommand(owner, { service, kind: resource, itemId: String(targetId) });
+        }
+    }
 
-    return postArrCommand(http, service, { name: 'ManualImport', importMode: 'auto', files });
+    const guards =
+        resource === 'series' || resource === 'artist'
+            ? guardedTargetIds.map(targetId =>
+                  registerPendingArrCommand(owner, http, {
+                      service,
+                      kind: resource,
+                      itemId: String(targetId),
+                      commandName: 'ManualImport'
+                  })
+              )
+            : [];
+
+    const payload =
+        resource === 'artist'
+            ? {
+                  name: 'ManualImport',
+                  importMode: 'auto',
+                  replaceExistingFiles: false,
+                  files: importable.map(r => ({
+                      path: r.path,
+                      artistId: r.artist?.id,
+                      albumId: r.album?.id,
+                      albumReleaseId: r.albumReleaseId,
+                      trackIds: trackIdsOf(r),
+                      ...(r.quality === undefined ? {} : { quality: r.quality }),
+                      ...(r.indexerFlags === undefined ? {} : { indexerFlags: r.indexerFlags }),
+                      downloadId,
+                      disableReleaseSwitching: r.disableReleaseSwitching ?? false
+                  }))
+              }
+            : {
+                  name: 'ManualImport',
+                  importMode: 'auto',
+                  files: importable.map(r => ({
+                      path: r.path,
+                      ...(resource === 'movie'
+                          ? { movieId: r.movie?.id }
+                          : {
+                                seriesId: r.series?.id,
+                                ...(r.seasonNumber === null || r.seasonNumber === undefined ? {} : { seasonNumber: r.seasonNumber }),
+                                episodeIds: (r.episodes ?? []).map(e => e.id)
+                            }),
+                      // Echoed back exactly as reported. A quality this code invented is a
+                      // file that imports as something it is not.
+                      ...(r.quality === undefined ? {} : { quality: r.quality }),
+                      ...(r.languages === undefined ? {} : { languages: r.languages }),
+                      ...(r.releaseGroup === null || r.releaseGroup === undefined ? {} : { releaseGroup: r.releaseGroup }),
+                      ...(r.indexerFlags === undefined ? {} : { indexerFlags: r.indexerFlags }),
+                      downloadId
+                  }))
+              };
+
+    let queued: CommandHandle;
+    try {
+        queued = await postArrCommand(http, service, payload);
+    } catch (err) {
+        for (const g of guards) {
+            if (isAmbiguousTransportError(err)) g.markAmbiguousPost();
+            else g.markSettled();
+        }
+        throw err;
+    }
+    for (const g of guards) {
+        g.setCommandId(queued.commandId);
+        // Download imports return immediately without polling, so transition to
+        // live-probed state (or ambiguous_post if the server returned no id).
+        if (queued.commandId === undefined) g.markAmbiguousPost();
+        else g.markUnsettled();
+    }
+    return queued;
 }
 
 /**
@@ -860,27 +922,21 @@ export async function startArrEpisodeRemap(
         ...(file.indexerFlags === undefined ? {} : { indexerFlags: file.indexerFlags })
     }));
 
-    let remap: CommandHandle;
-    try {
-        remap = await postArrCommand(http, service, { name: 'ManualImport', files });
-    } catch (err) {
-        if (isAmbiguousTransportError(err)) {
-            registerUnsettledArrCommand(owner, http, {
-                service,
-                kind: 'series',
-                itemId: String(id),
-                commandName: 'ManualImport'
-            });
-        }
-        throw err;
-    }
     const remapGuard = registerPendingArrCommand(owner, http, {
         service,
         kind: 'series',
         itemId: String(id),
-        commandName: 'ManualImport',
-        commandId: remap.commandId
+        commandName: 'ManualImport'
     });
+    let remap: CommandHandle;
+    try {
+        remap = await postArrCommand(http, service, { name: 'ManualImport', files });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) remapGuard.markAmbiguousPost();
+        else remapGuard.markSettled();
+        throw err;
+    }
+    remapGuard.setCommandId(remap.commandId);
     try {
         await awaitArrCommand(http, service, remap.commandId);
     } catch (err) {
@@ -1028,6 +1084,12 @@ async function startRenameRemappedFiles(
         wants: fenceText(r.newPath ?? '', { service, field: 'path' })
     }));
 
+    const guard = registerPendingArrCommand(owner, http, {
+        service,
+        kind: 'series',
+        itemId: String(seriesId),
+        commandName: 'RenameFiles'
+    });
     let rename: CommandHandle;
     try {
         rename = await postArrCommand(http, service, {
@@ -1036,23 +1098,11 @@ async function startRenameRemappedFiles(
             files: free.map(r => r.episodeFileId)
         });
     } catch (err) {
-        if (isAmbiguousTransportError(err)) {
-            registerUnsettledArrCommand(owner, http, {
-                service,
-                kind: 'series',
-                itemId: String(seriesId),
-                commandName: 'RenameFiles'
-            });
-        }
+        if (isAmbiguousTransportError(err)) guard.markAmbiguousPost();
+        else guard.markSettled();
         throw err;
     }
-    const guard = registerPendingArrCommand(owner, http, {
-        service,
-        kind: 'series',
-        itemId: String(seriesId),
-        commandName: 'RenameFiles',
-        commandId: rename.commandId
-    });
+    guard.setCommandId(rename.commandId);
 
     return {
         wait: async () => {

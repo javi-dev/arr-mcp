@@ -9,7 +9,7 @@ import type { IndexInput } from '../core/resolver.ts';
 import { readMetadataProfiles, readProfileNames, readQualityProfiles, readRootFolders, readTagNames, readTags, tagLabels } from './arrAdd.ts';
 import { findArrBlocklistEntry, readArrBlocklist, removeArrBlocklistItem } from './arrBlocklist.ts';
 import { awaitArrCommand, postArrCommand, readArrCommands, refreshArrItem, renameArrItem } from './arrCommands.ts';
-import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
+import { isAmbiguousTransportError, registerPendingArrCommand } from './arrCommandGuard.ts';
 import { arrGrabRecorded, traceArrDownload } from './arrDownloadTrace.ts';
 import { findArrHistoryForFail, markArrHistoryFailed, readArrHistory, readArrRedownloadFailedConfig } from './arrHistory.ts';
 import { listArrImportCandidates, runArrManualImport } from './arrManualImport.ts';
@@ -723,8 +723,13 @@ export class LidarrAdapter
         return listArrImportCandidates(this.http, this.id, 'artist', downloadId, mapping);
     }
 
-    async runManualImport(downloadId: string, mapping?: ImportMapping[], paths?: string[]): Promise<CommandHandle> {
-        return runArrManualImport(this.http, this.id, 'artist', downloadId, mapping, paths);
+    async runManualImport(
+        downloadId: string,
+        mapping?: ImportMapping[],
+        paths?: string[],
+        expectedTargets?: readonly { path: string; matchedId: number }[]
+    ): Promise<CommandHandle> {
+        return runArrManualImport(this.http, this.id, 'artist', downloadId, mapping, paths, expectedTargets, this);
     }
 
     async listCommands(): Promise<CommandStatus[]> {
@@ -1012,27 +1017,26 @@ export class LidarrAdapter
      */
     async startRetagFiles(id: string, trackFileIds: readonly number[]): Promise<SentWrite<RetagRun>> {
         const artistId = this.numericId('artist', id);
+        // Pre-register before POST so no alias or concurrent plan can slip in
+        // while the POST itself is in flight.
+        const guard = registerPendingArrCommand(this, this.http, {
+            service: this.id,
+            kind: 'artist',
+            itemId: String(artistId),
+            commandName: 'RetagFiles'
+        });
         let handle: CommandHandle;
         try {
             handle = await postArrCommand(this.http, this.id, { name: 'RetagFiles', artistId, files: [...trackFileIds] });
         } catch (err) {
             if (isAmbiguousTransportError(err)) {
-                registerUnsettledArrCommand(this, this.http, {
-                    service: this.id,
-                    kind: 'artist',
-                    itemId: String(artistId),
-                    commandName: 'RetagFiles'
-                });
+                guard.markAmbiguousPost();
+            } else {
+                guard.markSettled();
             }
             throw err;
         }
-        const guard = registerPendingArrCommand(this, this.http, {
-            service: this.id,
-            kind: 'artist',
-            itemId: String(artistId),
-            commandName: 'RetagFiles',
-            commandId: handle.commandId
-        });
+        guard.setCommandId(handle.commandId);
         return {
             wait: async () => {
                 let row: Awaited<ReturnType<typeof awaitArrCommand>>;

@@ -236,13 +236,12 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
                 noop: true
             };
         }
-        if (rotation) {
-            // A rotated remap changes Sonarr's server-wide naming format and
-            // requires the command queue to be clear. Check before apply so
-            // ManualImport does not half-apply while another series still has
-            // a pending RenameFiles command.
-            await assertNoPendingArrCommandsForBackend(adapter, adapter.id);
-        }
+        // Any non-noop remap can discover after `ManualImport` that every
+        // destination filename is occupied on disk and fall back to the
+        // server-wide temporary naming format, which requires the command queue
+        // to be clear. Check the backend before `ManualImport` so it cannot
+        // half-apply while another series still has a pending RenameFiles.
+        await assertNoPendingArrCommandsForBackend(adapter, adapter.id);
 
         return {
             target,
@@ -375,6 +374,9 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
             action,
             downloadId: download_id,
             paths: importable.map(c => c.path).sort(),
+            targets: importable
+                .map(c => ({ path: c.path, matchedId: c.matchedId as number }))
+                .sort((a, b) => a.path.localeCompare(b.path)),
             ...(mapping === undefined ? {} : { mapping }),
             ...(instance === undefined ? {} : { instance })
         }
@@ -421,11 +423,14 @@ async function applyImportAction(adapters: readonly ServiceAdapter[], plan: Writ
 
     if (action === 'remap' && id !== undefined && reassignments !== undefined) {
         const remapper = findRemapAdapter(adapters, service, instance);
-        const sent =
-            remapper.startEpisodeRemap !== undefined
-                ? await remapper.startEpisodeRemap(id, reassignments)
-                : { wait: () => remapper.runEpisodeRemap(id, reassignments) };
-        return { kind: 'remap', remapperId: remapper.id, seriesId: id, sent };
+        if (remapper.startEpisodeRemap !== undefined) {
+            const sent = await remapper.startEpisodeRemap(id, reassignments);
+            return { kind: 'remap', remapperId: remapper.id, seriesId: id, sent };
+        }
+        // Compatibility fallback: keep the entire legacy remap inside `apply`
+        // (holding the lane) rather than deferring writes to `afterWrite`.
+        const outcome = await remapper.runEpisodeRemap(id, reassignments);
+        return { kind: 'done', text: formatRemapOutcome(adapters, remapper.id, id, outcome) };
     }
 
     if (action === 'postprocess' && download_id !== undefined) {
@@ -461,7 +466,8 @@ async function applyImportAction(adapters: readonly ServiceAdapter[], plan: Writ
         const queued = await importer.runManualImport(
             download_id,
             toImportMapping(mapping),
-            plan.args?.paths as string[] | undefined
+            plan.args?.paths as string[] | undefined,
+            plan.args?.targets as readonly { path: string; matchedId: number }[] | undefined
         );
         return {
             kind: 'done',
@@ -563,6 +569,10 @@ export function registerImportDownload(server: McpServer, context: WriteContext,
         // Resolved from the arguments, so the permission checked, the audit row
         // written and the token issued all name the same instance.
         service: ({ service, instance }) => resolveInstance(adapters, service, instance).id,
+        laneKey: ({ service, instance }) => {
+            const target = resolveInstance(adapters, service, instance);
+            return target.backendKey ?? target.id;
+        },
         operation: 'import_download',
         tier: 'safe',
 

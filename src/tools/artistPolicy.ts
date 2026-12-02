@@ -111,8 +111,9 @@ export async function planArtistPolicy(
             (monitored === undefined || p.monitored === monitored) &&
             (monitor_new_items === undefined || p.monitorNewItems === monitor_new_items)
     );
-    if (already.length < targets.length) {
-        for (const p of targets) {
+    const alreadyIds = new Set(already.map(p => p.artistId));
+    for (const p of targets) {
+        if (!alreadyIds.has(p.artistId)) {
             await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: p.artistId });
         }
     }

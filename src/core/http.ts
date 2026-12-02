@@ -184,8 +184,11 @@ export class ServiceHttp {
      * and before auth, so they can never override it. A retry or a recovery
      * re-attempt resends them.
      */
-    async get<T>(path: string, opts?: { timeoutMs?: number; retry?: boolean; headers?: Record<string, string> }): Promise<T> {
-        return this.#request<T>('GET', path, undefined, opts?.retry ?? true, 'json', opts?.timeoutMs, opts?.headers);
+    async get<T>(
+        path: string,
+        opts?: { timeoutMs?: number; retry?: boolean; headers?: Record<string, string>; signal?: AbortSignal }
+    ): Promise<T> {
+        return this.#request<T>('GET', path, undefined, opts?.retry ?? true, 'json', opts?.timeoutMs, opts?.headers, undefined, opts?.signal);
     }
 
     /**
@@ -353,26 +356,37 @@ export class ServiceHttp {
         read: ReadAs = 'json',
         timeoutMs?: number,
         extraHeaders?: Record<string, string>,
-        beforeReplay?: () => boolean
+        beforeReplay?: () => boolean,
+        callerSignal?: AbortSignal
     ): Promise<T> {
+        const callerAborted = (): boolean => callerSignal?.aborted === true;
+        if (callerAborted()) {
+            throw new ServiceError('Timeout', this.#id, `request to ${path} was cancelled before sending`, {
+                cause: callerSignal?.reason,
+                preflight: true
+            });
+        }
         const admission = this.#admit();
-        const deadline = () => AbortSignal.timeout(timeoutMs ?? this.#timeoutMs);
+        const deadline = () => {
+            const timeout = AbortSignal.timeout(timeoutMs ?? this.#timeoutMs);
+            return callerSignal === undefined ? timeout : AbortSignal.any([timeout, callerSignal]);
+        };
         try {
             const result = await this.#attempt<T>(method, path, body, true, read, deadline(), extraHeaders, beforeReplay);
             this.#recordSuccess();
             return result;
         } catch (err) {
-            if (retryOnTimeout && err instanceof ServiceError && err.kind === 'Timeout') {
+            if (retryOnTimeout && !callerAborted() && err instanceof ServiceError && err.kind === 'Timeout') {
                 try {
                     const result = await this.#attempt<T>(method, path, body, true, read, deadline(), extraHeaders, beforeReplay);
                     this.#recordSuccess();
                     return result;
                 } catch (retryErr) {
-                    this.#record(retryErr, admission);
+                    if (!callerAborted()) this.#record(retryErr, admission);
                     throw retryErr;
                 }
             }
-            this.#record(err, admission);
+            if (!callerAborted()) this.#record(err, admission);
             throw err;
         } finally {
             if (admission === 'trial') this.#trialInFlight = false;
@@ -552,7 +566,8 @@ export class ServiceHttp {
                 {
                     remedy: this.#trialInFlight
                         ? 'A trial request is checking whether the service is back; try again shortly.'
-                        : `Not retried for ${CIRCUIT_COOLDOWN_MS / 1000}s. Fix the service, then try again.`
+                        : `Not retried for ${CIRCUIT_COOLDOWN_MS / 1000}s. Fix the service, then try again.`,
+                    preflight: true
                 }
             );
         }

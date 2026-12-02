@@ -54,12 +54,14 @@ export class ServiceError extends Error {
     readonly reason: 'unknown_user' | undefined;
     /** The HTTP status the service answered with, when that is what failed. */
     readonly status: number | undefined;
+    /** True when the failure happened before any HTTP request reached the service (breaker open, DNS, ECONNREFUSED, TLS handshake). */
+    readonly preflight: boolean | undefined;
 
     constructor(
         kind: ServiceErrorKind,
         service: string,
         detail: string,
-        opts?: { remedy?: string; cause?: unknown; reason?: 'unknown_user'; status?: number }
+        opts?: { remedy?: string; cause?: unknown; reason?: 'unknown_user'; status?: number; preflight?: boolean }
     ) {
         super(
             formatServiceError(kind, service, detail, opts?.remedy),
@@ -72,6 +74,7 @@ export class ServiceError extends Error {
         this.remedy = opts?.remedy;
         this.reason = opts?.reason;
         this.status = opts?.status;
+        this.preflight = opts?.preflight;
     }
 }
 
@@ -287,19 +290,22 @@ export function classifyFetchError(err: unknown, service: string, url: string): 
         return new ServiceError('Unreachable', service, `TLS error (${code}) at ${host}`, {
             remedy:
                 'The TLS certificate could not be verified. Use http:// on the LAN, or install a trusted certificate.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
     if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
         return new ServiceError('Unreachable', service, `DNS lookup failed for ${host}`, {
             remedy: 'The hostname does not resolve. Use an IP address, or check your DNS.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
     if (code === 'ECONNREFUSED') {
         return new ServiceError('Unreachable', service, `connection refused at ${host}`, {
             remedy: 'Nothing is listening on that port. Check the service is running and the port is right.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
     // Windows reports a firewall-blocked outbound connection as EACCES on
@@ -307,13 +313,15 @@ export function classifyFetchError(err: unknown, service: string, url: string): 
     if (code === 'EACCES' || code === 'EPERM') {
         return new ServiceError('Unreachable', service, `connection blocked at ${host}`, {
             remedy: 'Something refused to let the connection out, usually a local firewall. Check the host can reach that address and port.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
     if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
         return new ServiceError('Unreachable', service, `no route to ${host}`, {
             remedy: 'That address is not reachable from this machine. Check the IP is right and on a network this host can see.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
     if (code === 'ETIMEDOUT') {

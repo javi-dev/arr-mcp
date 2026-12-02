@@ -3,7 +3,7 @@ import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import { logger } from '../core/logger.ts';
 import { awaitArrCommand, postArrCommand, renamedCount } from './arrCommands.ts';
-import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
+import { isAmbiguousTransportError, registerPendingArrCommand } from './arrCommandGuard.ts';
 import type { CommandHandle, HealthCheck, SentWrite } from './types.ts';
 
 /**
@@ -280,27 +280,21 @@ const renamePass = async (
     remedy: string,
     owner: object
 ): Promise<number | undefined> => {
-    let queued: CommandHandle;
-    try {
-        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
-    } catch (err) {
-        if (isAmbiguousTransportError(err)) {
-            registerUnsettledArrCommand(owner, http, {
-                service,
-                kind: 'series',
-                itemId: String(seriesId),
-                commandName: 'RenameFiles'
-            });
-        }
-        throw err;
-    }
     const guard = registerPendingArrCommand(owner, http, {
         service,
         kind: 'series',
         itemId: String(seriesId),
-        commandName: 'RenameFiles',
-        commandId: queued.commandId
+        commandName: 'RenameFiles'
     });
+    let queued: CommandHandle;
+    try {
+        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) guard.markAmbiguousPost();
+        else guard.markSettled();
+        throw err;
+    }
+    guard.setCommandId(queued.commandId);
     let settled: Awaited<ReturnType<typeof awaitArrCommand>>;
     try {
         settled = await awaitArrCommand(http, service, queued.commandId);
@@ -376,29 +370,23 @@ export async function startRenameThroughTemporaryFormat(
 
     // Second pass under the real format: every destination is free now,
     // because the first pass moved every one of these files off it. The
-    // command is posted and registered before returning so the write lane can
-    // be released while conflicting same-series writes stay guarded.
-    let queued: CommandHandle;
-    try {
-        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
-    } catch (err) {
-        if (isAmbiguousTransportError(err)) {
-            registerUnsettledArrCommand(owner, http, {
-                service,
-                kind: 'series',
-                itemId: String(seriesId),
-                commandName: 'RenameFiles'
-            });
-        }
-        throw err;
-    }
+    // command is pre-registered before POST so conflicting same-series writes
+    // stay guarded across the POST and after the write lane is released.
     const guard = registerPendingArrCommand(owner, http, {
         service,
         kind: 'series',
         itemId: String(seriesId),
-        commandName: 'RenameFiles',
-        commandId: queued.commandId
+        commandName: 'RenameFiles'
     });
+    let queued: CommandHandle;
+    try {
+        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) guard.markAmbiguousPost();
+        else guard.markSettled();
+        throw err;
+    }
+    guard.setCommandId(queued.commandId);
     const secondPassRemedy = `The naming format is back to what it was, but these files may still carry "${RENAME_MARKER.trim()}". Check ${service}'s log, then run trigger_scan with action "rename" on this series to finish it.`;
 
     return {

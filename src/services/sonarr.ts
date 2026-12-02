@@ -343,8 +343,13 @@ export class SonarrAdapter
         return listArrImportCandidates(this.http, this.id, 'series', downloadId, mapping);
     }
 
-    async runManualImport(downloadId: string, mapping?: ImportMapping[], paths?: string[]): Promise<CommandHandle> {
-        return runArrManualImport(this.http, this.id, 'series', downloadId, mapping, paths);
+    async runManualImport(
+        downloadId: string,
+        mapping?: ImportMapping[],
+        paths?: string[],
+        expectedTargets?: readonly { path: string; matchedId: number }[]
+    ): Promise<CommandHandle> {
+        return runArrManualImport(this.http, this.id, 'series', downloadId, mapping, paths, expectedTargets, this);
     }
 
     async planEpisodeRemap(seriesId: string, reassignments: EpisodeReassignment[]): Promise<EpisodeRemapPlan> {

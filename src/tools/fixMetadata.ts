@@ -18,7 +18,8 @@ import { logger } from '../core/logger.ts';
 import { unfenced } from '../core/titleMatch.ts';
 import type { IdentityResolver } from '../core/identity.ts';
 import { ArtistTitleRefusal, BookTitleRefusal, filmOrSeriesMatch, isFilmOrSeries, type FilmOrSeries, type MergedItem } from '../core/resolver.ts';
-import { assertNoPendingArrCommand, getWriteGuardScope } from '../services/arrCommandGuard.ts';
+import { assertNoPendingArrCommand, getWriteGuardScope, isAmbiguousTransportError } from '../services/arrCommandGuard.ts';
+import { METADATA_REPAIR_TIMEOUT_MS } from '../services/mediaBrowser.ts';
 import {
     hasMediaDetails,
     hasMetadataInspect,
@@ -194,7 +195,6 @@ type RepairGuardEntry =
     | { state: 'cooldown'; token: symbol; until: number };
 
 const activeRepairsByScope = new WeakMap<object, Map<string, RepairGuardEntry>>();
-const AMBIGUOUS_REPAIR_COOLDOWN_MS = 30_000;
 const repairItemKey = (adapter: ServiceAdapter, itemId: string): string =>
     `${adapter.backendKey ?? adapter.id}\0${itemId.trim().toLowerCase()}`;
 
@@ -214,7 +214,7 @@ function readActiveRepair(adapter: ServiceAdapter, itemId: string): RepairGuardE
     const key = repairItemKey(adapter, itemId);
     const entry = table.get(key);
     if (entry === undefined) return undefined;
-    if (entry.state === 'cooldown' && Date.now() >= entry.until) {
+    if (entry.state === 'cooldown' && performance.now() >= entry.until) {
         table.delete(key);
         return undefined;
     }
@@ -241,16 +241,6 @@ function activeRepairError(adapter: ServiceAdapter, label: string, entry: Repair
         }
     );
 }
-
-/**
- * True when `repairMetadata` ended with a transport timeout or disconnect (no
- * HTTP status), so the media server may still be executing the rematch or
- * refresh in the background.
- */
-const isAmbiguousRepairError = (err: unknown): boolean =>
-    err instanceof ServiceError &&
-    (err.kind === 'Timeout' || err.kind === 'Unreachable') &&
-    err.status === undefined;
 
 async function planRetag(adapter: Lidarr, artistId: string, files: readonly number[] | undefined): Promise<WritePlan> {
     await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: artistId });
@@ -794,6 +784,13 @@ export function registerFixMetadata(
             if (id !== undefined && /^lidarr(?:[:/]|$)/i.test(id)) throw unknownLidarr(music, id);
             return id?.startsWith('grimmory:') === true ? (books?.id ?? 'grimmory') : (pickMediaServer(servers, service ?? prefixed(servers, id))?.adapter.id ?? 'jellyfin');
         },
+        laneKey: ({ service, id }) => {
+            const retag = lidarrTarget(music, id);
+            if (retag !== undefined) return retag.adapter.backendKey ?? retag.adapter.id;
+            if (id?.startsWith('grimmory:') === true) return books?.backendKey ?? books?.id ?? 'grimmory';
+            const media = pickMediaServer(servers, service ?? prefixed(servers, id))?.adapter;
+            return media?.backendKey ?? media?.id ?? 'jellyfin';
+        },
         operation: 'fix_metadata',
         tier: 'destructive',
 
@@ -1072,11 +1069,14 @@ ${note}`;
                 // The Lidarr the token's target names, not a fresh resolve.
                 const target = lidarrTarget(music, plan.target);
                 if (target === undefined) throw new ServiceError('NotFound', 'lidarr', `${plan.target} is no longer a configured Lidarr artist`);
-                const sent: SentWrite<RetagRun> =
-                    target.adapter.startRetagFiles !== undefined
-                        ? await target.adapter.startRetagFiles(bound.artistId, bound.files)
-                        : { wait: () => target.adapter.retagFiles(bound.artistId, bound.files) };
-                return { kind: 'retag' as const, adapter: target.adapter, bound, sent };
+                if (target.adapter.startRetagFiles !== undefined) {
+                    const sent = await target.adapter.startRetagFiles(bound.artistId, bound.files);
+                    return { kind: 'retag' as const, adapter: target.adapter, bound, sent };
+                }
+                // Compatibility fallback: keep the legacy retag POST and wait
+                // inside `apply` (holding the lane) rather than posting from `afterWrite`.
+                const run = await target.adapter.retagFiles(bound.artistId, bound.files);
+                return { kind: 'retagDone' as const, adapter: target.adapter, bound, run };
             }
             if (bound.kind === 'book') {
                 if (books === undefined) throw new ServiceError('NotFound', 'grimmory', 'no Grimmory is configured');
@@ -1115,13 +1115,14 @@ ${note}`;
                 ({ settled, matchedTo } = await adapter.repairMetadata(series.itemId, bound.providerId ?? {}));
             } catch (err) {
                 if (repairs.get(key)?.token === guardToken) {
-                    if (isAmbiguousRepairError(err)) {
-                        // The request timed out or dropped without an HTTP status;
-                        // the media server may still be running the rematch/refresh.
+                    if (isAmbiguousTransportError(err)) {
+                        // The request timed out, dropped, or hit a gateway timeout
+                        // after being sent; the media server may still be running
+                        // the rematch/refresh for up to METADATA_REPAIR_TIMEOUT_MS.
                         repairs.set(key, {
                             state: 'cooldown',
                             token: guardToken,
-                            until: Date.now() + Math.max(timing.waitMs, AMBIGUOUS_REPAIR_COOLDOWN_MS)
+                            until: performance.now() + Math.max(timing.waitMs, METADATA_REPAIR_TIMEOUT_MS)
                         });
                     } else {
                         repairs.delete(key);
@@ -1157,6 +1158,12 @@ ${note}`;
                       sent: SentWrite<RetagRun>;
                   }
                 | {
+                      kind: 'retagDone';
+                      adapter: Lidarr;
+                      bound: { artistId: string; files: number[]; scrub: boolean | null; albums: number[] | null };
+                      run: RetagRun;
+                  }
+                | {
                       kind: 'media';
                       adapter: MediaServer;
                       series: { itemId: string; kind: 'movie' | 'series'; title: string };
@@ -1174,6 +1181,9 @@ ${note}`;
             if (payload.kind === 'retag') {
                 const run = await payload.sent.wait();
                 return finishRetag(payload.adapter, payload.bound, run);
+            }
+            if (payload.kind === 'retagDone') {
+                return finishRetag(payload.adapter, payload.bound, payload.run);
             }
 
             const { adapter, series, providerId, before, settled, matchedTo, read, guardScope, key, guardToken } = payload;
@@ -1222,7 +1232,7 @@ ${note}`;
                 const waited = `${Math.round(waitedMs / 1000)} seconds`;
 
                 if (after === undefined) {
-                    keepCooldown = !settled && timing.waitMs > 0;
+                    keepCooldown = timing.waitMs > 0;
                     return {
                         mismatchesBefore: b,
                         comparedBefore: before.compared,
@@ -1237,7 +1247,10 @@ ${note}`;
                         ? ''
                         : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
 
-                keepCooldown = !held && !settled && timing.waitMs > 0;
+                // Keep a bounded cooldown whenever the read-back could not verify
+                // the item finished rebuilding (including a short `compared` read
+                // even after a synchronous identify).
+                keepCooldown = timing.waitMs > 0 && (after.compared < before.compared || (!held && !settled));
 
                 /**
                  * The write succeeding and the problem being fixed are two different
@@ -1273,13 +1286,13 @@ ${note}`;
                               'Run get_metadata_issues again in a few minutes. If they are still there, this repair does not fix them.'
                 };
             } catch (err) {
-                keepCooldown = !settled && timing.waitMs > 0;
+                keepCooldown = timing.waitMs > 0;
                 throw err;
             } finally {
                 const repairs = activeRepairsByScope.get(guardScope);
                 if (repairs?.get(key)?.token === guardToken) {
                     if (keepCooldown) {
-                        repairs.set(key, { state: 'cooldown', token: guardToken, until: Date.now() + timing.waitMs });
+                        repairs.set(key, { state: 'cooldown', token: guardToken, until: performance.now() + timing.waitMs });
                     } else {
                         repairs.delete(key);
                     }

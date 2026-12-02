@@ -220,7 +220,7 @@ export const COMMAND_WAIT_MS = 180_000;
 
 /** Sonarr's terminal states. `completed` is not success on its own: see
  *  `renamedCount` below for the command that lies about it. */
-const SETTLED_COMMAND_STATUSES = new Set(['completed', 'failed', 'aborted', 'cancelled', 'orphaned']);
+export const SETTLED_COMMAND_STATUSES = new Set(['completed', 'failed', 'aborted', 'cancelled', 'orphaned']);
 
 type RawCommandDetail = RawCommand & { message?: string; result?: string };
 

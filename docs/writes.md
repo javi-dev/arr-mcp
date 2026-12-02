@@ -298,47 +298,55 @@ lists are what was last seen.
 Other long waits also release the instance's lane, with narrower guards that
 block only the writes that would race with them:
 
-- **Remap `RenameFiles` and Lidarr `RetagFiles` waits.** Once a remap has
-  finished `ManualImport` (and, on a rotated rename, finished the first pass
-  and put Sonarr's naming format back), posting the final `RenameFiles`
-  releases the Sonarr lane while arr-mcp waits for it to settle (up to three
-  minutes). Lidarr's `RetagFiles` releases the Lidarr lane the same way. While
-  that command is `queued` or `started`, conflicting plans for the same series
-  or artist (such as `delete_episode_files`, `delete_media`, `update_media`,
-  `set_monitoring`, `import_download`, a second `fix_metadata` retag, another
-  remap, or an item `trigger_scan`) are refused without spending a confirmation
-  token, so direct API writes cannot overtake the queued command and a second
-  `RetagFiles` cannot queue over the first. A rotated remap on another series
-  also refuses in `plan` while any guarded command is pending on the same
-  Sonarr backend, rather than half-applying `ManualImport` first. Writes to
-  other items on the same instance run without waiting. If arr-mcp stops
-  waiting before a guarded command finishes (including an ambiguous POST
+- **Remap `RenameFiles`, download `ManualImport`, and Lidarr `RetagFiles` waits.**
+  Once a remap has finished `ManualImport` (and, on a rotated rename, finished
+  the first pass and put Sonarr's naming format back), posting the final
+  `RenameFiles` releases the Sonarr lane while arr-mcp waits for it to settle
+  (up to three minutes). Lidarr's `RetagFiles` releases the Lidarr lane the
+  same way, and `import_download`'s `import` action registers its posted
+  `ManualImport` command too. While a guarded command is `queued` or `started`,
+  conflicting plans for the same series or artist (such as
+  `delete_episode_files`, `delete_media`, `update_media`, `set_monitoring`,
+  `import_download`, a second `fix_metadata` retag, another remap, or an item
+  `trigger_scan`) are refused without spending a confirmation token, so direct
+  API writes cannot overtake the queued command and a second `RetagFiles`
+  cannot queue over the first. Any non-noop episode remap also checks the
+  Sonarr backend before `ManualImport` so a fallback to the temporary naming
+  format cannot fail mid-remap behind another series' pending `RenameFiles`.
+  Writes to other items on the same backend run without waiting. If arr-mcp
+  stops waiting before a guarded command finishes (including an ambiguous POST
   failure, a poll timeout or error, or a missing command id), later conflicting
-  plans check the service's live command status and clear the guard once the
-  command is no longer `queued` or `started`. Guards are keyed by backend URL
-  across config reloads.
+  plans probe the service's live command status and clear the guard only once
+  the command reaches an explicit terminal state (retaining ambiguous POSTs
+  through an acceptance grace window so an initially empty `/command` list
+  cannot drop them early). Write lanes and guards are keyed by backend URL
+  across aliases and config reloads.
 - **`grab_release` indexer re-searches.** A `grab_release` confirmation on
   Radarr, Sonarr, Whisparr, Lidarr or Shelfmark runs its slow release search
   (often 15 seconds or more, up to two minutes) outside the write lane, then
   acquires the lane for token verification and the grab POST. On the *arrs,
   a per-backend release-cache guard coordinates arr-mcp's own concurrent
-  searches: the grab does not block read searches while waiting for the write
-  lane, then once in the lane acquires exclusive release-cache access, re-runs
-  the search exclusively if another item's search may have overwritten that
-  `(indexerId, guid)` in the *arr's cache, and sends the grab POST. If a
-  search for another item ended with an ambiguous transport failure (such as a
-  timeout or disconnect, where the server may still be executing it), grabs
-  for other items refuse without spending their token until that search window
-  clears. Magnet grabs have no search and stay inside the torrent client's
-  write lane so duplicate checks stay serialised.
+  searches: waiting for active searches on other scopes to drain and any
+  exclusive overwrite re-search run outside the write lane so unrelated writes
+  and `get_releases` on other items do not stall on each other, and the lane
+  holds exclusive release-cache access only across token verification and the
+  grab POST. If a search for another item ended with an ambiguous transport
+  failure after being sent (such as a client timeout, mid-flight abort, socket
+  drop, or gateway `502`/`504`, where the server may still be executing it),
+  grabs for other items refuse immediately without spending their token until
+  that search window clears. Preflight failures where nothing reached the
+  server (circuit breaker open, DNS failure, connection refused) do not open
+  an ambiguity window. Magnet grabs have no search and stay inside the torrent
+  client's write lane so duplicate checks stay serialised.
 - **`fix_metadata` read-backs on Jellyfin, Emby and Plex.** Once the identify
   or match and refresh call returns, the lane is released for the read-back
   wait (up to about 30 seconds of polling pauses). A per-item guard refuses
   overlapping `fix_metadata` previews or confirmations for the same item on
   that media server until the read-back verifies or settles (or, after an
-  unverified read-back or an ambiguous transport failure on the repair call,
-  through a bounded cooldown), while writes to other items proceed. Guards are
-  keyed by backend URL across config reloads.
+  unverified or rebuilding read-back or an ambiguous transport failure on the
+  repair call, through a bounded cooldown), while writes to other items
+  proceed. Guards and write lanes are keyed by backend URL across aliases and
+  config reloads.
 
 The remaining waits still hold the lane, because the write itself is in flight
 or changes server-wide state:
