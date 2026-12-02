@@ -14,6 +14,7 @@ import { WhisparrAdapter } from '../src/services/whisparr.ts';
 import type { ServiceAdapter } from '../src/services/types.ts';
 import { registerFixProfile } from '../src/tools/fixProfile.ts';
 import type { LibraryLoader } from '../src/tools/library.ts';
+import { buildGetProfileIssues } from '../src/tools/profileIssues/index.ts';
 import { floorFindings, languagePreferenceFindings } from '../src/tools/profileIssues/rules.ts';
 import type { WriteToolResult } from '../src/tools/write.ts';
 import { instancesOf } from './helpers/instances.ts';
@@ -244,6 +245,34 @@ describe('fix_profile', () => {
 
         expect(served.puts[0]?.path).toBe(`/api/v3/qualityprofile/${RECORDED.id}`);
         expect(served.puts[0]?.body.minFormatScore).toBe(HEADROOM);
+    });
+
+    it('accepts the fenced profile name that get_profile_issues prints (round-trip)', async () => {
+        const before = withFloor(POSITIVE_TOTAL + 10);
+        const served = serving(before);
+        const adapter = new RadarrAdapter(keyed(7878), served.impl);
+        const issues = await buildGetProfileIssues([adapter as ServiceAdapter], { detail: 'full', limit: 10 }, []);
+        const floorIssue = issues.items.find(i => i.kind === 'unreachable_floor');
+        expect(floorIssue?.profile).toBe(`<<untrusted:radarr.qualityProfile>>${before.name}<</>>`);
+        expect(floorIssue?.profileId).toBe(before.id);
+
+        // Passing the fenced name back into get_profile_issues filters cleanly.
+        const filtered = await buildGetProfileIssues(
+            [adapter as ServiceAdapter],
+            { detail: 'full', limit: 10, profile: floorIssue!.profile! },
+            []
+        );
+        expect(filtered.items.some(i => i.kind === 'unreachable_floor')).toBe(true);
+
+        // Passing the fenced name back into fix_profile previews cleanly.
+        const { call } = harness(served);
+        const { structuredContent: preview } = await call({
+            service: 'radarr',
+            profile: floorIssue!.profile!,
+            finding: 'unreachable_floor'
+        });
+        expect(preview.applied).toBe(false);
+        expect(preview.summary).toContain(`from ${POSITIVE_TOTAL + 10} to ${HEADROOM}`);
     });
 
     /**

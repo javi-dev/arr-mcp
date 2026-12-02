@@ -3,6 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import type { ServiceInstance } from '../config/instances.ts';
 import { ServiceError } from '../core/errors.ts';
+import { unfence } from '../core/fence.ts';
 import { logger } from '../core/logger.ts';
 import type { ProfilarrAdapter } from '../services/profilarr.ts';
 import { hasProfileDiagnostics, hasProfileFix, type ProfileDiagnosticsCapable, type ProfileFixCapable, type ServiceAdapter } from '../services/types.ts';
@@ -135,11 +136,12 @@ export function registerFixProfile(
 
         async plan({ profile, finding }, adapter): Promise<WritePlan> {
             const data = await adapter.readProfileDiagnostics();
+            const wanted = unfence(profile).trim();
             const found =
-                data.profiles.find(p => p.name === profile) ??
-                (/^\d+$/.test(profile) ? data.profiles.find(p => p.id === Number(profile)) : undefined);
+                data.profiles.find(p => p.name === wanted) ??
+                (/^\d+$/.test(wanted) ? data.profiles.find(p => p.id === Number(wanted)) : undefined);
             if (found === undefined) {
-                throw new ServiceError('NotFound', adapter.id, `${adapter.id} has no quality profile "${profile}"`, {
+                throw new ServiceError('NotFound', adapter.id, `${adapter.id} has no quality profile "${wanted}"`, {
                     remedy: `Its profiles are: ${data.profiles.map(p => p.name).join(', ') || 'none'}.`
                 });
             }

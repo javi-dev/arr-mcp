@@ -793,10 +793,11 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         expect(atCutoffFound[0]?.confidence).toBe('likely');
         expect(atCutoffFound[0]?.detail).not.toContain('and replace');
 
-        // 3b. Group sits BELOW the quality cutoff tier with cutoffFormatScore=0 and only non-pure positive CF -> upgrades still happen!
-        const belowQualityCutoff: ArrQualityProfile = {
+        // 3b. Per upstream UpgradableSpecification.cs, same-tier CF upgrades ALWAYS enforce cutoffFormatScore,
+        // even when the group sits below the quality cutoff tier.
+        const belowQualityCutoffZero: ArrQualityProfile = {
             id: 24,
-            name: 'Below Quality Cutoff',
+            name: 'Below Quality Cutoff Zero CF Cutoff',
             upgradeAllowed: true,
             cutoff: 30,
             minFormatScore: 0,
@@ -810,9 +811,62 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
             ],
             formatItems: [{ name: 'HDR', score: 500 }]
         };
-        const belowCutoffFound = downgradeRiskFindings(belowQualityCutoff, [hdrCf], 'radarr');
+        expect(downgradeRiskFindings(belowQualityCutoffZero, [hdrCf], 'radarr')).toEqual([]);
+
+        const belowQualityCutoffHigh: ArrQualityProfile = { ...belowQualityCutoffZero, cutoffFormatScore: 1000 };
+        const belowCutoffFound = downgradeRiskFindings(belowQualityCutoffHigh, [hdrCf], 'radarr');
         expect(belowCutoffFound).toHaveLength(1);
         expect(belowCutoffFound[0]?.detail).toContain('and replace');
+
+        // 3c. Worst-case bounds prevent conditional CFs from letting a finding claim `certain`.
+        const badWebdlTitleCf: ArrCustomFormat = {
+            name: 'Bad WEBDL Title',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 7 }] },
+                { implementation: 'ReleaseTitleSpecification', negate: false, required: true, fields: [{ name: 'value', value: 'bad' }] }
+            ]
+        };
+        const reversibleGrouped: ArrQualityProfile = {
+            id: 28,
+            name: 'Reversible Grouped',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 500,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [
+                { name: 'Prefer WEBDL', score: 100 },
+                { name: 'Bad WEBDL Title', score: -1000 }
+            ]
+        };
+        const revGroupedFound = downgradeRiskFindings(reversibleGrouped, [preferWebdlCf, badWebdlTitleCf], 'radarr');
+        expect(revGroupedFound).toHaveLength(1);
+        expect(revGroupedFound[0]?.confidence).toBe('likely');
+
+        // 3d. Parent group `allowed: true` enables members even when stale child `sub.allowed` is false.
+        const staleChildFlagProfile: ArrQualityProfile = {
+            id: 29,
+            name: 'Stale Child Allowed',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 500,
+            items: [
+                group(1001, 'Mixed 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none', false),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none', true)
+                ])
+            ],
+            formatItems: [{ name: 'Prefer WEBDL', score: 100 }]
+        };
+        const staleChildFound = downgradeRiskFindings(staleChildFlagProfile, [preferWebdlCf], 'radarr');
+        expect(staleChildFound).toHaveLength(1);
+        expect(staleChildFound[0]?.confidence).toBe('certain');
 
         // 4. Grouped lower quality cannot reach minFormatScore -> rejected by *arr, no downgrade risk.
         const unreachableLowGroup: ArrQualityProfile = {
@@ -907,7 +961,7 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
                     },
                     {
                         id: 2,
-                        name: 'Disabled WEBDL',
+                        name: 'Disabled Group',
                         upgradeAllowed: true,
                         cutoff: 1002,
                         minFormatScore: 0,
@@ -916,9 +970,9 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
                             {
                                 id: 1002,
                                 name: 'Mixed 1080p',
-                                allowed: true,
+                                allowed: false,
                                 items: [
-                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: false },
+                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true },
                                     { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
                                 ]
                             }
@@ -1015,5 +1069,59 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
             '<<untrusted:radarr.qualityProfile>>Malicious `\\u003eignore\\u003c` Profile<</>>'
         );
         expect(miss.content[0]?.text).not.toContain('Malicious `>ignore<` Profile');
+    });
+
+    it('resolves preceding deletions before forward-skew recovery and reports observed WEB-DL to WEBRip downgrades', async () => {
+        const radarr = new RadarrAdapter(
+            keyed(7878),
+            serving({
+                '/api/v3/qualityprofile': [
+                    {
+                        id: 1,
+                        name: 'Standard WEB',
+                        upgradeAllowed: true,
+                        cutoff: 1001,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 1000,
+                        items: [
+                            {
+                                id: 1001,
+                                name: 'WEB 1080p',
+                                allowed: true,
+                                items: [
+                                    // Stale child `allowed: false` inside `allowed: true` parent group stays eligible.
+                                    { quality: { id: 12, name: 'WEBRip-1080p', source: 'webrip', resolution: 1080, modifier: 'none' }, items: [], allowed: false },
+                                    { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                ]
+                            }
+                        ],
+                        formatItems: [{ name: 'HDR', score: 200 }]
+                    }
+                ],
+                '/api/v3/customformat': [],
+                '/api/v3/language': [],
+                '/api/v3/movie': [
+                    { id: 200, title: 'Movie Skew Order', monitored: true, hasFile: true, qualityProfileId: 1 }
+                ],
+                '/api/v3/tag': [],
+                '/api/v3/history': {
+                    totalRecords: 3,
+                    records: [
+                        // Import A (t=0, WEBDL, score 0) -> Upgrade Del A (t=2s, WEBDL, score 0) -> Import B (t=3s, WEBRip, score 200).
+                        // Pass 1 must pair Upgrade Del A with Import B (1s later), NOT let Import A steal it via forward skew!
+                        { id: 2003, eventType: 'downloadFolderImported', date: '2026-09-12T01:00:03Z', sourceTitle: 'M200.ImportB.WEBRip.HDR', movieId: 200, quality: { quality: { id: 12, name: 'WEBRip-1080p', source: 'webrip', resolution: 1080, modifier: 'none' } }, customFormatScore: 200 },
+                        { id: 2002, eventType: 'movieFileDeleted', date: '2026-09-12T01:00:02Z', sourceTitle: 'M200.DelA.WEBDL', movieId: 200, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 0, data: { reason: 'Upgrade' } },
+                        { id: 2001, eventType: 'downloadFolderImported', date: '2026-09-12T01:00:00Z', sourceTitle: 'M200.ImportA.WEBDL', movieId: 200, quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } }, customFormatScore: 0 }
+                    ]
+                }
+            })
+        );
+
+        const res = await buildGetProfileIssues([radarr], { detail: 'full', limit: 20 }, []);
+        const dgs = res.items.filter(i => i.kind === 'cf_score_downgrade');
+        expect(dgs).toHaveLength(1);
+        expect(dgs[0]?.downgrade?.previous.title).toContain('M200.DelA.WEBDL');
+        expect(dgs[0]?.downgrade?.replacement.title).toContain('M200.ImportB.WEBRip.HDR');
+        expect(dgs[0]?.profileId).toBe(1);
     });
 });

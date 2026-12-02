@@ -3,7 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { serviceOf, type ServiceId } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
-import { fenceText } from '../core/fence.ts';
+import { fenceText, unfence } from '../core/fence.ts';
 import { logger } from '../core/logger.ts';
 import { humanBytes } from '../core/disks.ts';
 import { DetailSchema, READ_ONLY, listText, toolInput, type DetailLevel } from '../core/shape.ts';
@@ -146,8 +146,9 @@ function enabledQualityTiers(items: readonly ArrQualityProfileItem[] | undefined
             tiers.push(mapQualityMember(item.quality));
             continue;
         }
+        // In Radarr and Sonarr, the parent group's `allowed` flag governs all members inside it.
         const members = item.items
-            .filter(sub => sub.allowed && sub.quality !== undefined)
+            .filter(sub => sub.quality !== undefined)
             .map(sub => mapQualityMember(sub.quality!));
         const rawName = item.name ?? (item.id === undefined ? 'group' : `group ${item.id}`);
         tiers.push({
@@ -284,7 +285,7 @@ export async function buildInstanceOptions(
     onProfileSeen?: (name: string) => void
 ): Promise<InstanceOptions[]> {
     const wantFull = filter.detail === 'full' || filter.profile !== undefined;
-    const wantedProfile = filter.profile?.trim().toLowerCase();
+    const wantedProfile = filter.profile === undefined ? undefined : unfence(filter.profile).trim().toLowerCase();
     const includeConditions = filter.includeConditions === true;
 
     const rows = await Promise.all(

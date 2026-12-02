@@ -3,7 +3,8 @@ import * as z from 'zod/v4';
 import { SERVICES_KEY } from '../../config/schema.ts';
 import type { ServiceInstance } from '../../config/instances.ts';
 import { shownValue } from '../../core/pastedUrl.ts';
-import { fenceText } from '../../core/fence.ts';
+import { fenceText, unfence } from '../../core/fence.ts';
+import { instantOf } from '../../core/instant.ts';
 import { logger } from '../../core/logger.ts';
 import { nextStepLine, stepsField, type NextStep } from '../../core/nextStep.ts';
 import { ARR_NAMES } from '../../core/resolver.ts';
@@ -55,6 +56,8 @@ type ProfileIssue = {
     instance?: string;
     /** Absent for `profilarr_drift`, and for a history downgrade whose item's profile could not be resolved. */
     profile?: string;
+    /** Numeric profile id when known; accepted verbatim by `fix_profile` and `get_instance_options`. */
+    profileId?: number;
     kind: FindingKind;
     confidence: Confidence;
     detail: string;
@@ -242,9 +245,10 @@ export async function buildGetProfileIssues(
     const notes: string[] = [];
 
     if (targeted.length === 0) notes.push(NO_MATCHING_INSTANCE_NOTE);
-    const wanted = opts.profile?.toLowerCase();
-    // Every profile name an instance that answered holds, for the note when none is `profile`.
-    const seenNames = new Set<string>();
+    // Unfence so a model can copy `items[].profile` or a miss-note entry directly into `profile`.
+    const wanted = opts.profile === undefined ? undefined : unfence(opts.profile).trim().toLowerCase();
+    // Keyed by lowercased raw name so identical profile names across instances appear once in the miss note.
+    const seenNames = new Map<string, string>();
     let profileFound = false;
 
     await Promise.all(
@@ -264,7 +268,11 @@ export async function buildGetProfileIssues(
             // A name typed with other casing must not read as a clean profile.
             const profiles = wanted === undefined ? data.profiles : data.profiles.filter(p => p.name.toLowerCase() === wanted);
             for (const p of data.profiles) {
-                if (p.name !== '') seenNames.add(fenceText(p.name, { service: adapter.id, field: 'qualityProfile' }));
+                if (p.name === '') continue;
+                const key = p.name.toLowerCase();
+                if (!seenNames.has(key)) {
+                    seenNames.set(key, fenceText(p.name, { service: adapter.id, field: 'qualityProfile' }));
+                }
             }
             if (profiles.length > 0) profileFound = true;
 
@@ -288,7 +296,8 @@ export async function buildGetProfileIssues(
                         remedy: `${profileOwner(service)}, ${f.remedy}`,
                         service,
                         ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
-                        ...(fencedProfile === undefined ? {} : { profile: fencedProfile })
+                        ...(fencedProfile === undefined ? {} : { profile: fencedProfile }),
+                        ...(profile.id === undefined ? {} : { profileId: profile.id })
                     });
                 }
             }
@@ -296,16 +305,25 @@ export async function buildGetProfileIssues(
             if ((service === 'radarr' || service === 'sonarr') && hasHistory(adapter) && (wanted === undefined || profiles.length > 0)) {
                 try {
                     // Fetch imports and deletions separately so grabs/failures cannot evict upgrade pairs
-                    // from the recent window, then merge and deduplicate by `(event, id)`.
+                    // from the recent window, then align their overlap when either window is full.
                     const [importedRead, deletedRead] = await Promise.all([
                         adapter.readHistory({ eventType: 'imported', want: HISTORY_SCAN_LIMIT }),
                         adapter.readHistory({ eventType: 'deleted', want: HISTORY_SCAN_LIMIT })
                     ]);
+                    const importedItems = Array.isArray(importedRead) ? importedRead : importedRead.items;
+                    const deletedItems = Array.isArray(deletedRead) ? deletedRead : deletedRead.items;
+                    const windowFloor =
+                        (importedItems.length >= HISTORY_SCAN_LIMIT || deletedItems.length >= HISTORY_SCAN_LIMIT) &&
+                        importedItems.length > 0 &&
+                        deletedItems.length > 0
+                            ? Math.max(
+                                  Math.min(...importedItems.map(e => instantOf(e.at))),
+                                  Math.min(...deletedItems.map(e => instantOf(e.at)))
+                              )
+                            : undefined;
                     const seenEvents = new Set<string>();
-                    const entries = [
-                        ...(Array.isArray(importedRead) ? importedRead : importedRead.items),
-                        ...(Array.isArray(deletedRead) ? deletedRead : deletedRead.items)
-                    ].filter(e => {
+                    const entries = [...importedItems, ...deletedItems].filter(e => {
+                        if (windowFloor !== undefined && instantOf(e.at) < windowFloor) return false;
                         const key = `${e.event}:${e.id}`;
                         if (seenEvents.has(key)) return false;
                         seenEvents.add(key);
@@ -336,7 +354,6 @@ export async function buildGetProfileIssues(
                         const downgrades = historyDowngradeFindings(
                             pairs,
                             data.profiles,
-                            data.formats,
                             profileByMediaId,
                             service,
                             adapter.id
@@ -347,6 +364,7 @@ export async function buildGetProfileIssues(
                                 service,
                                 ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
                                 ...(dg.profile === undefined ? {} : { profile: dg.profile }),
+                                ...(dg.profileId === undefined ? {} : { profileId: dg.profileId }),
                                 kind: dg.kind,
                                 confidence: dg.confidence,
                                 detail: dg.detail,
@@ -364,7 +382,11 @@ export async function buildGetProfileIssues(
     );
 
     if (opts.profile !== undefined && seenNames.size > 0 && !profileFound) {
-        notes.push(`No instance checked has a quality profile named "${shownValue(opts.profile)}", so this empty result says nothing about it. The profiles are: ${[...seenNames].sort().join(', ')}.`);
+        const listed = [...seenNames.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([, fenced]) => fenced)
+            .join(', ');
+        notes.push(`No instance checked has a quality profile named "${shownValue(unfence(opts.profile).trim())}", so this empty result says nothing about it. The profiles are: ${listed}.`);
     }
 
     if (profilarr === undefined) {

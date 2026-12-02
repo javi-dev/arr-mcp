@@ -31,6 +31,7 @@ type HistoryDowngradeFinding = Finding & {
     rawProfile?: string;
     /** Fenced profile display value for `ProfileIssue.profile`, omitted when unavailable or empty. */
     profile?: string;
+    profileId?: number;
     downgrade: DowngradeEvidence;
 };
 
@@ -212,7 +213,7 @@ function normalizeSpecSource(source: string | undefined, name: string | undefine
     if (/\bblu-?ray\b/i.test(text)) return 'bluray';
     if (/\bweb-?dl\b/i.test(text)) return 'webdl';
     if (/\bweb-?rip\b/i.test(text)) return 'webrip';
-    if (/\braw-?hd\b/i.test(text)) return 'tvraw';
+    if (/\braw-?hd\b/i.test(text)) return service === 'radarr' ? 'tv' : 'tvraw';
     if (/\b(?:hdtv|sdtv|pdtv)\b/i.test(text)) return 'tv';
     if (/\bdvd\b/i.test(text)) return 'dvd';
     if (/\btelesync\b/i.test(text)) return 'telesync';
@@ -653,22 +654,6 @@ function evaluatePairDifferential(
 }
 
 /**
- * Priority tier index of `profile.cutoff` inside `profile.items` (0 = lowest,
- * higher = better), matching both top-level quality groups (`item.id`) and
- * leaf qualities (`item.quality.id` or nested `sub.quality.id`).
- */
-function cutoffTierIndex(profile: ArrQualityProfile): number | undefined {
-    if (profile.cutoff === undefined || profile.items === undefined) return undefined;
-    for (let i = 0; i < profile.items.length; i += 1) {
-        const item = profile.items[i]!;
-        if (item.id === profile.cutoff) return i;
-        if (item.quality?.id === profile.cutoff) return i;
-        if (item.items.some(sub => sub.quality?.id === profile.cutoff)) return i;
-    }
-    return undefined;
-}
-
-/**
  * Static profile analysis for Issue #15: detects quality profiles where quality
  * grouping or negative/differential custom format scores let a lower quality or
  * source outrank a higher one purely on custom format score.
@@ -696,25 +681,23 @@ export function downgradeRiskFindings(
     // *arr requires newScore > currentScore strictly, so even a 0 setting needs at least +1.
     const minUpgrade = Math.max(1, profile.minUpgradeFormatScore ?? 1);
     const upgradesEnabled = profile.upgradeAllowed !== false;
-    const cutoffTier = cutoffTierIndex(profile);
 
     const findings: Finding[] = [];
     const flaggedQualities = new Set<string>();
 
     // Check 1: Mixed quality groups where CF scores act as the tie-breaker.
-    for (let groupIdx = 0; groupIdx < profile.items.length; groupIdx += 1) {
-        const item = profile.items[groupIdx]!;
+    for (const item of profile.items) {
         if (!item.allowed || item.items.length < 2) continue;
 
+        // In Radarr and Sonarr (`QualityAllowedByProfileSpecification`), the parent group's
+        // `allowed` flag governs every member inside the group regardless of stale child flags.
         const members = item.items
-            .filter((sub): sub is ArrQualityProfileItem & { quality: ArrQualityRef } => sub.allowed && sub.quality !== undefined)
+            .filter((sub): sub is ArrQualityProfileItem & { quality: ArrQualityRef } => sub.quality !== undefined)
             .map(sub => ({
                 ref: sub.quality,
                 classified: classifyQuality(sub.quality, service)
             }));
         if (members.length < 2) continue;
-
-        const groupBelowQualityCutoff = cutoffTier !== undefined && groupIdx < cutoffTier;
 
         let bestMatch:
             | {
@@ -736,18 +719,17 @@ export function downgradeRiskFindings(
                 const diff = evaluatePairDifferential(a.classified, b.classified, analyzed);
                 // If `low` can never satisfy `minFormatScore`, *arr rejects it and it cannot outrank `high`.
                 if (diff.lowBounds.maxScore < profile.minFormatScore) continue;
-                if (diff.maxPotentialDelta <= 0 && diff.pureDelta <= 0) continue;
+                if (diff.maxPotentialDelta <= 0) continue;
 
-                // Upgrades proceed unconditionally while the file's quality is below `profile.cutoff`.
-                // At or above the quality cutoff, upgrades proceed only when the existing file's CF
-                // score is strictly below `cutoffFormatScore`.
+                // Per upstream Radarr/Sonarr `UpgradableSpecification.cs`, same-tier custom format
+                // upgrades always require `currentCustomFormatScore < cutoffFormatScore`, regardless
+                // of whether the group sits below the quality cutoff.
                 const highBelowCutoff =
-                    groupBelowQualityCutoff ||
                     profile.cutoffFormatScore === undefined ||
                     diff.highBounds.minScore < profile.cutoffFormatScore;
                 const guaranteedHighBelowCutoff =
-                    groupBelowQualityCutoff ||
-                    (profile.cutoffFormatScore !== undefined && diff.highBounds.pureScore < profile.cutoffFormatScore);
+                    profile.cutoffFormatScore !== undefined &&
+                    diff.highBounds.maxScore < profile.cutoffFormatScore;
                 const canReplace = upgradesEnabled && highBelowCutoff && diff.maxPotentialDelta >= minUpgrade;
 
                 const substantial = isSubstantialGroupMix(a.classified, b.classified);
@@ -785,14 +767,16 @@ export function downgradeRiskFindings(
         flaggedQualities.add(highLabel.toLowerCase());
 
         const hasPureExactDriver = bestMatch.diff.drivers.some(d => d.exact && d.pure);
-        const lowGuaranteedReachable = bestMatch.diff.lowBounds.pureScore >= profile.minFormatScore;
+        // Worst-case bounds ensure conditional CFs cannot reverse a `certain` claim.
+        const guaranteedDelta = bestMatch.diff.lowBounds.minScore - bestMatch.diff.highBounds.maxScore;
+        const lowGuaranteedReachable = bestMatch.diff.lowBounds.minScore >= profile.minFormatScore;
         const deterministicDowngrade = upgradesEnabled
             ? bestMatch.canReplace &&
               bestMatch.guaranteedHighBelowCutoff &&
-              bestMatch.diff.pureDelta >= minUpgrade &&
+              guaranteedDelta >= minUpgrade &&
               lowGuaranteedReachable &&
               hasPureExactDriver
-            : bestMatch.diff.pureDelta >= 1 && lowGuaranteedReachable && hasPureExactDriver;
+            : guaranteedDelta >= 1 && lowGuaranteedReachable && hasPureExactDriver;
         const confidence: Confidence = deterministicDowngrade ? 'certain' : 'likely';
 
         const driverText =
@@ -822,7 +806,7 @@ export function downgradeRiskFindings(
             enabledQualities.push(classifyQuality(item.quality, service));
         }
         for (const sub of item.items) {
-            if (sub.allowed && sub.quality !== undefined) enabledQualities.push(classifyQuality(sub.quality, service));
+            if (sub.quality !== undefined) enabledQualities.push(classifyQuality(sub.quality, service));
         }
     }
 
@@ -843,8 +827,8 @@ export function downgradeRiskFindings(
             if (!isQualityDowngrade(high, low).downgraded) continue;
             const lowBounds = qualityScoreBounds(low, analyzed);
             if (lowBounds.maxScore < profile.minFormatScore) continue;
-            // Prefer a lower quality that is unconditionally reachable (pureScore >= minFormatScore).
-            if (reachableLower === undefined || lowBounds.pureScore > reachableLower.bounds.pureScore) {
+            // Prefer a lower quality whose worst-case score still meets minFormatScore.
+            if (reachableLower === undefined || lowBounds.minScore > reachableLower.bounds.minScore) {
                 reachableLower = { quality: low, bounds: lowBounds };
             }
         }
@@ -855,7 +839,7 @@ export function downgradeRiskFindings(
         const cfText = matchingNegs
             .map(n => `${fenceText(n.name, { service: adapterId, field: 'customFormat' })} (${n.score})`)
             .join(', ');
-        const confidence: Confidence = reachableLower.bounds.pureScore >= profile.minFormatScore ? 'certain' : 'likely';
+        const confidence: Confidence = reachableLower.bounds.minScore >= profile.minFormatScore ? 'certain' : 'likely';
         findings.push({
             kind: 'cf_downgrade_risk',
             confidence,
@@ -870,8 +854,8 @@ export function downgradeRiskFindings(
 /**
  * Priority tier index and effective enabled status of a quality inside
  * `profile.items` (0 = lowest priority, higher index = higher priority).
- * All qualities inside one group share the same tier index; a nested quality
- * is allowed only when both its parent group and the leaf item are allowed.
+ * All qualities inside one group share the same tier index and inherit the
+ * parent group's `allowed` flag (matching Radarr and Sonarr).
  */
 function qualityTierInfo(
     profile: ArrQualityProfile,
@@ -889,8 +873,7 @@ function qualityTierInfo(
     for (let i = 0; i < profile.items.length; i += 1) {
         const item = profile.items[i]!;
         if (matches(item.quality)) return { index: i, allowed: item.allowed };
-        const sub = item.items.find(s => matches(s.quality));
-        if (sub !== undefined) return { index: i, allowed: item.allowed && sub.allowed };
+        if (item.items.some(s => matches(s.quality))) return { index: i, allowed: item.allowed };
     }
     return undefined;
 }
@@ -962,7 +945,10 @@ export function pairUpgradeDowngrades(
     for (const timeline of byKey.values()) {
         timeline.sort(oldestFirst);
         const usedDeletionIds = new Set<string>();
+        const matchedPairs = new Map<number, HistoryEntry>();
 
+        // Pass 1: resolve all normal-order pairs (nearest preceding Upgrade deletion) first so
+        // forward timestamp-skew recovery cannot steal a deletion that belongs to the next import.
         for (let idx = 0; idx < timeline.length; idx += 1) {
             const imp = timeline[idx]!;
             if (imp.event !== 'imported' || imp.mediaId === undefined) continue;
@@ -972,8 +958,6 @@ export function pairUpgradeDowngrades(
             let bestDelta = Number.POSITIVE_INFINITY;
             let ambiguousTie = false;
 
-            // Scan backward to the nearest preceding Upgrade deletion, stopping at any
-            // intervening import, non-upgrade deletion, or already-used deletion.
             for (let j = idx - 1; j >= 0; j -= 1) {
                 const ev = timeline[j]!;
                 if (ev.event === 'imported' || !isUpgradeDeletion(ev) || usedDeletionIds.has(ev.id)) break;
@@ -989,27 +973,50 @@ export function pairUpgradeDowngrades(
                 }
             }
 
-            // Only if no preceding candidate exists, allow up to 5s of forward same-transaction
-            // timestamp skew, still stopping at any intervening import, non-upgrade deletion, or used deletion.
-            if (bestDel === undefined && !ambiguousTie) {
-                for (let j = idx + 1; j < timeline.length; j += 1) {
-                    const ev = timeline[j]!;
-                    if (ev.event === 'imported' || !isUpgradeDeletion(ev) || usedDeletionIds.has(ev.id)) break;
-                    const skew = instantOf(ev.at) - impTime;
-                    if (skew > UPGRADE_PAIR_SKEW_MS) break;
-                    if (skew < 0) continue;
-                    if (skew < bestDelta) {
-                        bestDelta = skew;
-                        bestDel = ev;
-                        ambiguousTie = false;
-                    } else if (skew === bestDelta) {
-                        ambiguousTie = true;
-                    }
+            if (bestDel !== undefined && !ambiguousTie) {
+                usedDeletionIds.add(bestDel.id);
+                matchedPairs.set(idx, bestDel);
+            }
+        }
+
+        // Pass 2: recover same-transaction forward skew (up to 5s) only for still-unmatched imports
+        // and unclaimed deletions, stopping at any intervening import, non-upgrade deletion, or used deletion.
+        for (let idx = 0; idx < timeline.length; idx += 1) {
+            if (matchedPairs.has(idx)) continue;
+            const imp = timeline[idx]!;
+            if (imp.event !== 'imported' || imp.mediaId === undefined) continue;
+
+            const impTime = instantOf(imp.at);
+            let bestDel: HistoryEntry | undefined;
+            let bestSkew = Number.POSITIVE_INFINITY;
+            let ambiguousTie = false;
+
+            for (let j = idx + 1; j < timeline.length; j += 1) {
+                const ev = timeline[j]!;
+                if (ev.event === 'imported' || !isUpgradeDeletion(ev) || usedDeletionIds.has(ev.id)) break;
+                const skew = instantOf(ev.at) - impTime;
+                if (skew > UPGRADE_PAIR_SKEW_MS) break;
+                if (skew < 0) continue;
+                if (skew < bestSkew) {
+                    bestSkew = skew;
+                    bestDel = ev;
+                    ambiguousTie = false;
+                } else if (skew === bestSkew) {
+                    ambiguousTie = true;
                 }
             }
 
-            if (bestDel === undefined || ambiguousTie) continue;
-            usedDeletionIds.add(bestDel.id);
+            if (bestDel !== undefined && !ambiguousTie) {
+                usedDeletionIds.add(bestDel.id);
+                matchedPairs.set(idx, bestDel);
+            }
+        }
+
+        for (let idx = 0; idx < timeline.length; idx += 1) {
+            const bestDel = matchedPairs.get(idx);
+            if (bestDel === undefined) continue;
+            const imp = timeline[idx]!;
+            if (imp.mediaId === undefined) continue;
 
             if (
                 bestDel.customFormatScore === undefined ||
@@ -1065,7 +1072,6 @@ export function pairUpgradeDowngrades(
 export function historyDowngradeFindings(
     pairs: ReturnType<typeof pairUpgradeDowngrades>,
     profiles: readonly ArrQualityProfile[],
-    formats: readonly ArrCustomFormat[],
     profileByMediaId: ReadonlyMap<string, MediaProfileInfo>,
     service: 'radarr' | 'sonarr',
     adapterId: string = service
@@ -1076,7 +1082,6 @@ export function historyDowngradeFindings(
         if (p.id !== undefined) profileById.set(p.id, p);
         if (p.name !== '') profileByName.set(p.name.toLowerCase(), p);
     }
-    const formatsByName = new Map(formats.map(f => [f.name, f]));
 
     const findings: HistoryDowngradeFinding[] = [];
 
@@ -1097,6 +1102,10 @@ export function historyDowngradeFindings(
 
             if (nextScore < profile.minFormatScore) continue;
 
+            // Per upstream Radarr/Sonarr `UpgradableSpecification.cs`, same-tier CF score upgrades
+            // always stop once `currentCustomFormatScore >= cutoffFormatScore`.
+            if (profile.cutoffFormatScore !== undefined && prevScore >= profile.cutoffFormatScore) continue;
+
             // *arr requires newScore > currentScore strictly, so even a 0 setting needs at least +1.
             const minUpgrade = Math.max(1, profile.minUpgradeFormatScore ?? 1);
             if (nextScore - prevScore < minUpgrade) continue;
@@ -1111,8 +1120,8 @@ export function historyDowngradeFindings(
                     name: pair.replacement.qualityInfo?.name ?? pair.replacement.quality
                 });
                 // Automatic *arr upgrades only replace within the same quality tier (`nextTier === prevTier`)
-                // when the replacement quality is enabled (`nextTier.allowed`). A higher tier means quality
-                // order drove the upgrade; a lower, disabled, or missing tier means a manual grab or edit.
+                // when that tier is enabled (`nextTier.allowed`). A higher tier means quality order drove
+                // the upgrade; a lower, disabled, or missing tier means a manual grab or later edit.
                 if (
                     prevTier === undefined ||
                     nextTier === undefined ||
@@ -1121,40 +1130,20 @@ export function historyDowngradeFindings(
                 ) {
                     continue;
                 }
-                const cutoffTier = cutoffTierIndex(profile);
-                const belowQualityCutoff = cutoffTier !== undefined && prevTier.index < cutoffTier;
-                if (!belowQualityCutoff && profile.cutoffFormatScore !== undefined && prevScore >= profile.cutoffFormatScore) {
-                    continue;
-                }
-            } else if (profile.cutoffFormatScore !== undefined && prevScore >= profile.cutoffFormatScore) {
-                continue;
             }
-
-            // Stay consistent with static analysis on stock WEB-DL/WEBRip groups unless the profile
-            // actually carries a direct CF driver favoring the lower source over the higher one.
-            if (!isSubstantialGroupMix(pair.prevClassified, pair.nextClassified)) {
-                const analyzed = profile.formatItems
-                    .filter(f => f.score !== 0)
-                    .map(f => ({
-                        name: f.name,
-                        score: f.score,
-                        target: analyzeCustomFormatTarget(formatsByName.get(f.name), f.name, service)
-                    }));
-                const diff = evaluatePairDifferential(pair.prevClassified, pair.nextClassified, analyzed);
-                if (diff.drivers.length === 0) continue;
-            }
-        } else if (!isSubstantialGroupMix(pair.prevClassified, pair.nextClassified)) {
-            continue;
         }
 
+        const rawFallbackName =
+            mediaProfile?.profileName === undefined ? undefined : unfence(mediaProfile.profileName);
         const fencedProfile =
             profile !== undefined
                 ? profile.name === ''
                     ? undefined
                     : fenceText(profile.name, { service: adapterId, field: 'qualityProfile' })
-                : mediaProfile?.profileName === undefined || mediaProfile.profileName === ''
+                : rawFallbackName === undefined || rawFallbackName === ''
                   ? undefined
-                  : mediaProfile.profileName;
+                  : fenceText(rawFallbackName, { service: adapterId, field: 'qualityProfile' });
+        const profileId = profile?.id ?? mediaProfile?.profileId;
 
         const prevQuality = pair.previous.quality ?? pair.prevClassified.name ?? pair.prevClassified.sourceLabel;
         const nextQuality = pair.replacement.quality ?? pair.nextClassified.name ?? pair.nextClassified.sourceLabel;
@@ -1181,6 +1170,7 @@ export function historyDowngradeFindings(
             confidence: 'likely',
             ...(profile !== undefined && profile.name !== '' ? { rawProfile: profile.name } : {}),
             ...(fencedProfile === undefined ? {} : { profile: fencedProfile }),
+            ...(profileId === undefined ? {} : { profileId }),
             detail,
             remedy,
             downgrade: {
