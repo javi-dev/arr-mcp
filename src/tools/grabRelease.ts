@@ -24,6 +24,7 @@ import { isAmbiguousTransportError } from '../services/arrCommandGuard.ts';
 import {
     arrReleaseScopeKey,
     beginArrGrab,
+    isAmbiguousGrabBlockError,
     recordAmbiguousArrGrab,
     RELEASE_SEARCH_TIMEOUT_MS,
     runWithReleaseSearchSignal
@@ -485,7 +486,10 @@ export function registerGrabRelease(
                     try {
                         prepared = await buildGrabPlan(args);
                     } catch (err) {
-                        if (initialScope !== undefined && guard.hasAmbiguousGrab(initialScope)) {
+                        if (ctx.signal?.aborted === true) {
+                            throw ctx.unspent('the request was cancelled while searching for releases');
+                        }
+                        if (isAmbiguousGrabBlockError(err)) {
                             throw ambiguousGrabError();
                         }
                         throw err;
@@ -530,7 +534,12 @@ export function registerGrabRelease(
                                 try {
                                     prepared = await buildGrabPlan(args);
                                 } catch (err) {
-                                    if (guard.hasAmbiguousGrab(scope)) throw ambiguousGrabError();
+                                    if (ctx.signal?.aborted === true) {
+                                        throw ctx.unspent('the request was cancelled while re-verifying the release');
+                                    }
+                                    if (isAmbiguousGrabBlockError(err)) {
+                                        throw ambiguousGrabError();
+                                    }
                                     throw err;
                                 }
                                 if (ctx.signal?.aborted === true) {

@@ -1231,8 +1231,11 @@ ${note}`;
                     await timing.sleep(timing.pollMs);
                     waitedMs += timing.pollMs;
                     const next = await readAfter();
+                    // Require two consecutive readable improved polls; a failed
+                    // poll in between breaks the streak rather than comparing
+                    // against an older pre-error snapshot.
+                    held = improved(lastRead) && improved(next) && next?.mismatches.length === lastRead?.mismatches.length;
                     lastRead = next;
-                    held = improved(after) && improved(next) && next?.mismatches.length === after?.mismatches.length;
                     if (next !== undefined) after = next;
                     if (held) break;
                 }

@@ -3282,4 +3282,126 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
             new RegExp(`ManualImport command \\(command ${newestCmdId}\\)`)
         );
     });
+
+    it('requires a /command probe started AFTER grace expiry before clearing an ambiguous_post guard on absence', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        const getGate = gate();
+        let getStarted = false;
+        let delayFirstGet = true;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v1/artist/101') return jsonResponse({ id: 101, artistName: 'Artist One', monitored: true });
+            if (url.pathname === '/api/v1/retag') return jsonResponse(RETAG_FIXTURE);
+            if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
+            if (url.pathname === '/api/v1/command' && method === 'POST') {
+                return jsonResponse({ message: 'gateway timeout' }, 504);
+            }
+            if (url.pathname === '/api/v1/command' && method === 'GET') {
+                if (delayFirstGet) {
+                    delayFirstGet = false;
+                    getStarted = true;
+                    await getGate.opened;
+                }
+                return jsonResponse([]);
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8695);
+        const lidarr = new LidarrAdapter(cfg, impl);
+        const ctx = writeContext({ lidarr: cfg });
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, {}, ctx.library, undefined, undefined, [lidarr]);
+
+        const p1 = await call('fix_metadata', { id: 'lidarr:101' });
+        await expect(call('fix_metadata', { id: 'lidarr:101', confirm: p1.structuredContent.confirm_token })).rejects.toThrow();
+
+        // Advance to 1s before grace expiry and start GET /command while still inside grace.
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS - 1_000);
+        const staleProbe = call('fix_metadata', { id: 'lidarr:101' });
+        await vi.waitFor(() => expect(getStarted).toBe(true));
+
+        // Now advance past grace expiry BEFORE the stale GET returns []: it MUST still refuse and keep the guard!
+        await vi.advanceTimersByTimeAsync(2_000);
+        getGate.open();
+        await expect(staleProbe).rejects.toThrow(/could not confirm whether it has finished/);
+
+        // A fresh GET started AFTER grace expiry clears the guard cleanly.
+        const fresh = await call('fix_metadata', { id: 'lidarr:101' });
+        expect(fresh.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('does not treat improved -> 503 -> improved read-back polls as held across two consecutive reads', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        let allLeavesCalls = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/library/metadata/10/allLeaves') {
+                allLeavesCalls += 1;
+                // Calls 1-3: preview, confirm plan, before (1 mismatch).
+                if (allLeavesCalls <= 3) {
+                    return jsonResponse({
+                        MediaContainer: {
+                            Metadata: [
+                                { type: 'episode', ratingKey: '101', title: 'Wrong', parentIndex: 1, index: 1, Media: [{ Part: [{ file: '/media/Show 1/S01E02.mkv' }] }] }
+                            ]
+                        }
+                    });
+                }
+                // Call 5 (middle poll): 503 while rebuilding!
+                if (allLeavesCalls === 5) {
+                    return jsonResponse({ message: 'rebuilding' }, 503);
+                }
+                // Calls 4 and 6: improved (0 mismatches), separated by the 503 on call 5!
+                return jsonResponse({
+                    MediaContainer: {
+                        Metadata: [
+                            { type: 'episode', ratingKey: '101', title: 'Episode Two', parentIndex: 1, index: 2, Media: [{ Part: [{ file: '/media/Show 1/S01E02.mkv' }] }] }
+                        ]
+                    }
+                });
+            }
+            if (url.pathname === '/library/metadata/10/refresh' && method === 'PUT') return new Response('', { status: 200 });
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const plexCfg = {
+            url: 'http://192.0.2.50:32400',
+            token: 't',
+            timeout_ms: 10_000,
+            allow_metadata_repair: true,
+            permissions: { safe_write: true, destructive: true }
+        } as unknown as AnyServiceConfig;
+        const plex = new PlexAdapter(plexCfg as never, impl);
+        const merged = [
+            { kind: 'series', title: 'Show 1', ids: {}, media_servers: { plex: { itemId: '10' } }, playback: { service: 'plex', itemId: '10' } }
+        ];
+        const loader = {
+            load: async () => ({ index: { all: () => merged, search: () => merged }, degraded: [] }),
+            invalidate: vi.fn()
+        } as unknown as LibraryLoader;
+        const ctx: WriteContext = {
+            permissions: permissionSourceFrom(instancesOf({ plex: plexCfg })),
+            confirm: new ConfirmTokens(),
+            audit: WriteAudit.ephemeral(),
+            library: loader
+        };
+        const identity = { resolve: async () => ({ id: '1', name: 'user1' }) } as unknown as IdentityResolver;
+        const timing: RepairTiming = { pollMs: 5_000, waitMs: 10_000, sleep: ms => new Promise(r => setTimeout(r, ms)) };
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, { primary: { adapter: plex, identity } }, loader, timing);
+
+        const p1 = await call('fix_metadata', { id: 'plex:10' });
+        const run1 = call('fix_metadata', { id: 'plex:10', confirm: p1.structuredContent.confirm_token });
+        await vi.advanceTimersByTimeAsync(11_000);
+        const res1 = await run1;
+        expect(res1.structuredContent.result).toMatchObject({ verified: false });
+
+        // Because it did not hold across two consecutive reads, the cooldown guard remains active.
+        await expect(call('fix_metadata', { id: 'plex:10' })).rejects.toThrow(/recently started a fix_metadata repair/);
+    });
 });

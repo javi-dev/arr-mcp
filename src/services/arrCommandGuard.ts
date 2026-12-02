@@ -291,14 +291,17 @@ async function sweepUnsettledBackend(scope: object, backend: string, http: Servi
         }
         if (candidates.length === 0) return;
 
+        const probeStartedAt = performance.now();
         const rows = await fetchCommandList(http);
         if (rows === undefined) return;
-        const now = performance.now();
         for (const { key, entry } of candidates) {
             if (entry.state === 'active') continue;
             const probe = probeFromCommandList(rows, entry.kind, entry.itemId, entry.commandName, entry.commandId);
             if (probe.state === 'settled') {
-                if (entry.state === 'ambiguous_post' && now < (entry.graceUntil ?? 0)) continue;
+                // Judge grace against when the GET started, not when it returned:
+                // an empty list captured just before grace expired cannot prove
+                // the command did not queue right after.
+                if (entry.state === 'ambiguous_post' && probeStartedAt < (entry.graceUntil ?? 0)) continue;
                 deleteEntry(scope, backend, key, entry);
             }
         }
@@ -420,28 +423,36 @@ async function verifyEntriesClear(
     key: string,
     list: readonly PendingEntry[],
     serviceLabel?: string,
-    prefetchedRows?: readonly RawCommandRow[]
+    prefetched?: { rows: readonly RawCommandRow[]; startedAt: number }
 ): Promise<void> {
     for (const entry of list) {
         if (entry.state === 'active') throw pendingActiveError(entry, serviceLabel);
     }
 
     const liveHttp = httpByOwner.get(owner);
-    const batchRows =
-        prefetchedRows ??
-        (list.length > 1 ? await fetchCommandList(liveHttp ?? list[0]!.http) : undefined);
+    let batch = prefetched;
+    if (batch === undefined && list.length > 1) {
+        const startedAt = performance.now();
+        const rows = await fetchCommandList(liveHttp ?? list[0]!.http);
+        if (rows !== undefined) batch = { rows, startedAt };
+    }
 
     for (const entry of list) {
-        const probe =
-            batchRows !== undefined
-                ? probeFromCommandList(batchRows, entry.kind, entry.itemId, entry.commandName, entry.commandId)
-                : await probeLiveCommand(
-                      liveHttp ?? entry.http,
-                      entry.kind,
-                      entry.itemId,
-                      entry.commandName,
-                      entry.commandId
-                  );
+        let probeStartedAt: number;
+        let probe: ProbeResult;
+        if (batch !== undefined) {
+            probeStartedAt = batch.startedAt;
+            probe = probeFromCommandList(batch.rows, entry.kind, entry.itemId, entry.commandName, entry.commandId);
+        } else {
+            probeStartedAt = performance.now();
+            probe = await probeLiveCommand(
+                liveHttp ?? entry.http,
+                entry.kind,
+                entry.itemId,
+                entry.commandName,
+                entry.commandId
+            );
+        }
 
         if (probe.state === 'active') {
             // Keep `ambiguous_post` entries in `ambiguous_post` with their
@@ -452,10 +463,11 @@ async function verifyEntriesClear(
         }
 
         if (probe.state === 'settled') {
-            if (entry.state === 'ambiguous_post' && performance.now() < (entry.graceUntil ?? 0)) {
-                // Do not drop an ambiguous POST before its acceptance grace
-                // window has passed: the request may still be reaching the
-                // server's queue.
+            if (entry.state === 'ambiguous_post' && probeStartedAt < (entry.graceUntil ?? 0)) {
+                // Require a probe started AFTER the acceptance grace window
+                // before dropping an ambiguous POST on absence: a list
+                // captured before expiry may predate the command entering the
+                // server's queue even if the response arrives after expiry.
                 throw pendingUnknownError(entry, serviceLabel);
             }
             deleteEntry(scope, backend, key, entry);
@@ -484,14 +496,16 @@ async function verifyEntryGroups(
     }
     if (probeCount === 0) return;
 
-    const batchRows =
-        probeCount > 1 && firstHttp !== undefined
-            ? await fetchCommandList(httpByOwner.get(owner) ?? firstHttp)
-            : undefined;
+    let batch: { rows: readonly RawCommandRow[]; startedAt: number } | undefined;
+    if (probeCount > 1 && firstHttp !== undefined) {
+        const startedAt = performance.now();
+        const rows = await fetchCommandList(httpByOwner.get(owner) ?? firstHttp);
+        if (rows !== undefined) batch = { rows, startedAt };
+    }
 
     for (const { key, entries } of groups) {
         if (entries.length === 0) continue;
-        await verifyEntriesClear(scope, owner, backend, key, entries, serviceLabel, batchRows);
+        await verifyEntriesClear(scope, owner, backend, key, entries, serviceLabel, batch);
     }
 }
 

@@ -145,8 +145,14 @@ function hasOtherAmbiguousGrab(state: ReleaseCacheState, scope: string, now = pe
     return false;
 }
 
+const ambiguousGrabBlockErrors = new WeakSet<ServiceError>();
+
+/** True when `err` is a release-search refusal caused by an active ambiguous grab window. */
+export const isAmbiguousGrabBlockError = (err: unknown): boolean =>
+    err instanceof ServiceError && ambiguousGrabBlockErrors.has(err);
+
 function ambiguousGrabBlocksSearchError(service: string): ServiceError {
-    return new ServiceError(
+    const err = new ServiceError(
         'UpstreamError',
         service,
         `a release grab on ${service} ended without a definitive response and may still read the release cache`,
@@ -155,6 +161,8 @@ function ambiguousGrabBlocksSearchError(service: string): ServiceError {
             preflight: true
         }
     );
+    ambiguousGrabBlockErrors.add(err);
+    return err;
 }
 
 /**
