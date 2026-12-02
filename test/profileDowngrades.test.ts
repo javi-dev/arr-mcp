@@ -1,0 +1,472 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import type { KeyedServiceConfig } from '../src/config/schema.ts';
+import { RadarrAdapter } from '../src/services/radarr.ts';
+import { SonarrAdapter } from '../src/services/sonarr.ts';
+import type { ArrCustomFormat, ArrQualityProfile, ArrQualityProfileItem, ServiceAdapter } from '../src/services/types.ts';
+import {
+    classifyQuality,
+    downgradeRiskFindings,
+    isQualityDowngrade
+} from '../src/tools/profileIssues/downgrades.ts';
+import { buildGetProfileIssues } from '../src/tools/profileIssues/index.ts';
+import { serving } from './helpers/serve.ts';
+
+const keyed = (port: number): KeyedServiceConfig => ({
+    url: `http://192.0.2.10:${port}`,
+    api_key: 'k',
+    timeout_ms: 10_000,
+    permissions: { safe_write: false, destructive: false }
+});
+
+const loadFixture = (rel: string): unknown =>
+    JSON.parse(readFileSync(join(import.meta.dirname, '..', rel), 'utf8'));
+
+const qItem = (
+    id: number,
+    name: string,
+    source: string,
+    resolution: number,
+    modifier?: string,
+    allowed = true
+): ArrQualityProfileItem => ({
+    allowed,
+    quality: { id, name, source, resolution, ...(modifier === undefined ? {} : { modifier }) },
+    items: []
+});
+
+const group = (id: number, name: string, members: ArrQualityProfileItem[], allowed = true): ArrQualityProfileItem => ({
+    id,
+    name,
+    allowed,
+    items: members
+});
+
+describe('Issue #15: quality/source classification and downgrade comparison', () => {
+    it('recognises source downgrades at equal resolution and resolution downgrades', () => {
+        const remux1080 = classifyQuality({ name: 'Bluray-1080p Remux', source: 'blurayRaw', resolution: 1080 });
+        const bluray1080 = classifyQuality({ name: 'Bluray-1080p', source: 'bluray', resolution: 1080 });
+        const webdl1080 = classifyQuality({ name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' });
+        const webdl2160 = classifyQuality({ name: 'WEBDL-2160p', source: 'webdl', resolution: 2160, modifier: 'none' });
+
+        expect(isQualityDowngrade(remux1080, bluray1080)).toEqual({ downgraded: true, dimension: 'source' });
+        expect(isQualityDowngrade(bluray1080, webdl1080)).toEqual({ downgraded: true, dimension: 'source' });
+        expect(isQualityDowngrade(webdl2160, webdl1080)).toEqual({ downgraded: true, dimension: 'resolution' });
+        // Upgrading resolution (1080p Bluray to 2160p WEB-DL) is not a downgrade.
+        expect(isQualityDowngrade(bluray1080, webdl2160)).toEqual({ downgraded: false });
+        // Upgrading source (WEB-DL to Bluray) is not a downgrade.
+        expect(isQualityDowngrade(webdl1080, bluray1080)).toEqual({ downgraded: false });
+    });
+});
+
+describe('Issue #15: static profile analysis (cf_downgrade_risk)', () => {
+    it('flags a Sonarr profile grouping Remux with Bluray encode when Remux has a negative custom format score', () => {
+        const profile: ArrQualityProfile = {
+            id: 1,
+            name: 'HD-1080p',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 10000,
+            items: [
+                group(1001, 'Bluray 1080p', [
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080),
+                    qItem(20, 'Bluray-1080p Remux', 'blurayRaw', 1080)
+                ])
+            ],
+            formatItems: [{ name: 'Remux', score: -10000 }]
+        };
+        const formats: ArrCustomFormat[] = [
+            {
+                name: 'Remux',
+                specifications: [
+                    { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 7 }] }
+                ]
+            }
+        ];
+
+        const found = downgradeRiskFindings(profile, formats, 'sonarr');
+        expect(found).toHaveLength(1);
+        expect(found[0]?.kind).toBe('cf_downgrade_risk');
+        expect(found[0]?.confidence).toBe('certain');
+        expect(found[0]?.detail).toContain('Bluray-1080p Remux');
+        expect(found[0]?.detail).toContain('Bluray-1080p');
+        expect(found[0]?.detail).toContain('-10000');
+    });
+
+    it('flags a Radarr profile grouping Bluray with WEB-DL when custom formats are scored', () => {
+        const profile: ArrQualityProfile = {
+            id: 2,
+            name: 'Merged 1080p',
+            upgradeAllowed: true,
+            cutoff: 1002,
+            minFormatScore: 0,
+            cutoffFormatScore: 10000,
+            items: [
+                group(1002, 'Bluray|WEB 1080p', [
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [{ name: 'WEB Tier 01', score: 1700 }]
+        };
+
+        const found = downgradeRiskFindings(profile, [], 'radarr');
+        expect(found).toHaveLength(1);
+        expect(found[0]?.kind).toBe('cf_downgrade_risk');
+        expect(found[0]?.confidence).toBe('likely');
+        expect(found[0]?.detail).toContain('Bluray-1080p');
+        expect(found[0]?.detail).toContain('WEBDL-1080p');
+    });
+
+    it('flags a separate-tier higher quality made unreachable by a pure negative quality/source CF', () => {
+        const profile: ArrQualityProfile = {
+            id: 3,
+            name: 'Penalized Remux',
+            upgradeAllowed: true,
+            cutoff: 30,
+            minFormatScore: 0,
+            items: [
+                qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none'),
+                qItem(30, 'Remux-1080p', 'bluray', 1080, 'remux')
+            ],
+            formatItems: [
+                { name: 'Remux', score: -10000 },
+                { name: 'HDR', score: 500 }
+            ]
+        };
+        const formats: ArrCustomFormat[] = [
+            {
+                name: 'Remux',
+                specifications: [
+                    { implementation: 'QualityModifierSpecification', negate: false, required: true, fields: [{ name: 'value', value: 5 }] }
+                ]
+            }
+        ];
+
+        const found = downgradeRiskFindings(profile, formats, 'radarr');
+        expect(found).toHaveLength(1);
+        expect(found[0]?.kind).toBe('cf_downgrade_risk');
+        expect(found[0]?.confidence).toBe('certain');
+        expect(found[0]?.detail).toContain('Remux-1080p');
+        expect(found[0]?.detail).toContain('minFormatScore (0)');
+    });
+
+    it('stays quiet on standard TRaSH-style profiles with separate tiers and WEB-DL + WEBRip grouped', () => {
+        const profile: ArrQualityProfile = {
+            id: 4,
+            name: 'HD Bluray + WEB',
+            upgradeAllowed: true,
+            cutoff: 7,
+            minFormatScore: 0,
+            cutoffFormatScore: 10000,
+            items: [
+                group(1001, 'WEB 1080p', [
+                    qItem(12, 'WEBRip-1080p', 'webrip', 1080, 'none'),
+                    qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none')
+                ]),
+                qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+            ],
+            formatItems: [
+                { name: 'WEB Tier 01', score: 1700 },
+                { name: 'LQ', score: -10000 }
+            ]
+        };
+        const formats: ArrCustomFormat[] = [
+            {
+                name: 'LQ',
+                specifications: [
+                    { implementation: 'ReleaseTitleSpecification', negate: false, required: false, fields: [{ name: 'value', value: 'badgroup' }] }
+                ]
+            }
+        ];
+
+        expect(downgradeRiskFindings(profile, formats, 'radarr')).toEqual([]);
+    });
+
+    it('ignores negated quality specs and never fires on Lidarr or recorded default fixtures', () => {
+        const negatedFormat: ArrCustomFormat = {
+            name: 'Not Remux',
+            specifications: [
+                { implementation: 'QualityModifierSpecification', negate: true, required: true, fields: [{ name: 'value', value: 5 }] }
+            ]
+        };
+        const profile: ArrQualityProfile = {
+            id: 1,
+            name: 'Keep Remux',
+            upgradeAllowed: true,
+            minFormatScore: 0,
+            items: [
+                qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none'),
+                qItem(30, 'Remux-1080p', 'bluray', 1080, 'remux')
+            ],
+            formatItems: [{ name: 'Not Remux', score: -10000 }]
+        };
+        expect(downgradeRiskFindings(profile, [negatedFormat], 'radarr')).toEqual([]);
+
+        // Standard/default profiles in recorded live fixtures produce zero downgrade findings;
+        // mega-group profiles (such as 1080p Quality / 2160p Balanced) are flagged cleanly
+        // without blaming codec or ban-list formats as blanket Bluray penalties.
+        const radarrProfiles = loadFixture('test/fixtures/radarr/qualityprofile.json') as ArrQualityProfile[];
+        const radarrAny = radarrProfiles.find(p => p.name === 'Any')!;
+        const radarrHd = radarrProfiles.find(p => p.name === 'HD-1080p')!;
+        const radarrBalanced = radarrProfiles.find(p => p.name === '2160p Balanced')!;
+        expect(downgradeRiskFindings(radarrAny, [], 'radarr')).toEqual([]);
+        expect(downgradeRiskFindings(radarrHd, [], 'radarr')).toEqual([]);
+        const balancedFindings = downgradeRiskFindings(radarrBalanced, [], 'radarr');
+        expect(balancedFindings.map(f => f.kind)).toEqual(['cf_downgrade_risk']);
+        expect(balancedFindings[0]?.detail).not.toContain('x265 (Bluray)');
+        expect(balancedFindings[0]?.detail).not.toContain('Banned UHD Bluray');
+
+        const sonarrProfiles = loadFixture('test/fixtures/sonarr/qualityprofile.json') as ArrQualityProfile[];
+        expect(downgradeRiskFindings(sonarrProfiles.find(p => p.name === 'Any')!, [], 'sonarr')).toEqual([]);
+        expect(downgradeRiskFindings(sonarrProfiles.find(p => p.name === 'WEB-2160p')!, [], 'sonarr')).toEqual([]);
+
+        const lidarrProfiles = loadFixture('test/fixtures/lidarr/qualityprofile.json') as ArrQualityProfile[];
+        for (const p of lidarrProfiles) {
+            expect(downgradeRiskFindings(p, [], 'lidarr')).toEqual([]);
+        }
+    });
+});
+
+describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_issues', () => {
+    it('flags a Sonarr episode upgrade from Remux to encode caused purely by custom format score', async () => {
+        const sonarr = new SonarrAdapter(
+            keyed(8989),
+            serving({
+                '/api/v3/qualityprofile': [
+                    {
+                        id: 1,
+                        name: 'HD-1080p',
+                        upgradeAllowed: true,
+                        cutoff: 1001,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 10000,
+                        items: [
+                            {
+                                id: 1001,
+                                name: 'Bluray 1080p',
+                                allowed: true,
+                                items: [
+                                    { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080 }, items: [], allowed: true },
+                                    { quality: { id: 20, name: 'Bluray-1080p Remux', source: 'blurayRaw', resolution: 1080 }, items: [], allowed: true }
+                                ]
+                            }
+                        ],
+                        formatItems: []
+                    }
+                ],
+                '/api/v3/customformat': [],
+                '/api/v3/language': [],
+                '/api/v3/series': [
+                    { id: 15, title: 'Example Show', monitored: true, qualityProfileId: 1, statistics: { episodeFileCount: 1 } }
+                ],
+                '/api/v3/tag': [],
+                '/api/v3/history': {
+                    totalRecords: 2,
+                    records: [
+                        {
+                            id: 202,
+                            eventType: 'downloadFolderImported',
+                            date: '2026-09-10T03:00:02Z',
+                            sourceTitle: 'Example.Show.S01E01.1080p.BluRay.x264-GRP',
+                            seriesId: 15,
+                            episodeId: 501,
+                            quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080 } },
+                            customFormats: [{ id: 1, name: 'HD Bluray Tier 01' }],
+                            customFormatScore: 1800
+                        },
+                        {
+                            id: 201,
+                            eventType: 'episodeFileDeleted',
+                            date: '2026-09-10T03:00:00Z',
+                            sourceTitle: 'Example.Show.S01E01.1080p.BluRay.REMUX-OLD',
+                            seriesId: 15,
+                            episodeId: 501,
+                            quality: { quality: { id: 20, name: 'Bluray-1080p Remux', source: 'blurayRaw', resolution: 1080 } },
+                            customFormats: [{ id: 2, name: 'Remux' }],
+                            customFormatScore: -10000,
+                            data: { reason: 'Upgrade' }
+                        }
+                    ]
+                }
+            })
+        );
+
+        const result = await buildGetProfileIssues([sonarr], { detail: 'standard', limit: 20 }, []);
+        const dg = result.items.find(i => i.kind === 'cf_score_downgrade');
+        expect(dg).toBeDefined();
+        expect(dg).toMatchObject({
+            service: 'sonarr',
+            profile: 'HD-1080p',
+            kind: 'cf_score_downgrade',
+            confidence: 'certain',
+            downgrade: {
+                mediaId: '15',
+                episodeId: '501',
+                previous: {
+                    quality: 'Bluray-1080p Remux',
+                    source: 'Remux',
+                    customFormatScore: -10000
+                },
+                replacement: {
+                    quality: 'Bluray-1080p',
+                    source: 'Bluray',
+                    customFormatScore: 1800
+                }
+            }
+        });
+        expect(dg?.detail).toContain('CF score -10000');
+        expect(dg?.detail).toContain('CF score 1800');
+        expect(dg?.detail).toContain('HD-1080p');
+
+        // Minimal detail omits the structured downgrade payload while preserving detail text.
+        const minimal = await buildGetProfileIssues([sonarr], { detail: 'minimal', limit: 20 }, []);
+        const minDg = minimal.items.find(i => i.kind === 'cf_score_downgrade');
+        expect(minDg).toBeDefined();
+        expect(minDg).not.toHaveProperty('downgrade');
+        expect(minDg).not.toHaveProperty('remedy');
+    });
+
+    it('flags a Radarr movie upgrade from Bluray to WEB-DL in the same group, and excludes intentional tier upgrades', async () => {
+        const makeRadarr = (grouped: boolean) =>
+            new RadarrAdapter(
+                keyed(7878),
+                serving({
+                    '/api/v3/qualityprofile': [
+                        {
+                            id: 3,
+                            name: 'Movies 1080p',
+                            upgradeAllowed: true,
+                            cutoff: grouped ? 1003 : 3,
+                            minFormatScore: 0,
+                            cutoffFormatScore: 10000,
+                            items: grouped
+                                ? [
+                                      {
+                                          id: 1003,
+                                          name: 'Bluray|WEB 1080p',
+                                          allowed: true,
+                                          items: [
+                                              { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true },
+                                              { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                          ]
+                                      }
+                                  ]
+                                : [
+                                      // WEB-DL deliberately ranked in a strictly higher tier than Bluray.
+                                      { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, items: [], allowed: true },
+                                      { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, items: [], allowed: true }
+                                  ],
+                            formatItems: []
+                        }
+                    ],
+                    '/api/v3/customformat': [],
+                    '/api/v3/language': [],
+                    '/api/v3/movie': [{ id: 88, title: 'Example Movie', monitored: true, hasFile: true, qualityProfileId: 3 }],
+                    '/api/v3/tag': [],
+                    '/api/v3/history': {
+                        totalRecords: 2,
+                        records: [
+                            {
+                                id: 302,
+                                eventType: 'downloadFolderImported',
+                                date: '2026-09-11T04:10:03Z',
+                                sourceTitle: 'Example.Movie.2024.1080p.WEB-DL-GRP',
+                                movieId: 88,
+                                quality: { quality: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' } },
+                                customFormats: [{ id: 9, name: 'WEB Tier 01' }],
+                                customFormatScore: 1700
+                            },
+                            {
+                                id: 301,
+                                eventType: 'movieFileDeleted',
+                                date: '2026-09-11T04:10:00Z',
+                                sourceTitle: 'Example.Movie.2024.1080p.BluRay-OLD',
+                                movieId: 88,
+                                quality: { quality: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' } },
+                                customFormats: [],
+                                customFormatScore: 0,
+                                data: { reason: 'Upgrade' }
+                            }
+                        ]
+                    }
+                })
+            );
+
+        const groupedRes = await buildGetProfileIssues([makeRadarr(true)], { detail: 'full', limit: 20 }, []);
+        const dg = groupedRes.items.find(i => i.kind === 'cf_score_downgrade');
+        expect(dg).toMatchObject({
+            service: 'radarr',
+            profile: 'Movies 1080p',
+            confidence: 'certain',
+            downgrade: {
+                mediaId: '88',
+                previous: { quality: 'Bluray-1080p', source: 'Bluray', customFormatScore: 0 },
+                replacement: { quality: 'WEBDL-1080p', source: 'WEB-DL', customFormatScore: 1700 }
+            }
+        });
+
+        // Respects the `profile` filter.
+        const wrongProfile = await buildGetProfileIssues([makeRadarr(true)], { detail: 'full', limit: 20, profile: 'Other' }, []);
+        expect(wrongProfile.items.filter(i => i.kind === 'cf_score_downgrade')).toEqual([]);
+
+        // When profile explicitly places WEB-DL in a strictly higher tier than Bluray, do not flag as CF-only downgrade.
+        const tieredRes = await buildGetProfileIssues([makeRadarr(false)], { detail: 'full', limit: 20 }, []);
+        expect(tieredRes.items.filter(i => i.kind === 'cf_score_downgrade')).toEqual([]);
+    });
+
+    it('ignores non-Upgrade deletions, different episodes, non-increasing scores, resolution upgrades, and degrades cleanly on history errors', async () => {
+        const sonarr = new SonarrAdapter(
+            keyed(8989),
+            serving({
+                '/api/v3/qualityprofile': [{ id: 1, name: 'HD', upgradeAllowed: true, minFormatScore: 0, items: [], formatItems: [] }],
+                '/api/v3/customformat': [],
+                '/api/v3/language': [],
+                '/api/v3/series': [{ id: 10, title: 'Example Show', monitored: true, qualityProfileId: 1 }],
+                '/api/v3/tag': [],
+                '/api/v3/history': {
+                    totalRecords: 8,
+                    records: [
+                        // Case 1: Manual deletion (not Upgrade) -> ignored.
+                        { id: 2, eventType: 'downloadFolderImported', date: '2026-09-10T01:00:02Z', sourceTitle: 'A.WEBDL', seriesId: 10, episodeId: 1, quality: { quality: { name: 'WEBDL-1080p', source: 'web', resolution: 1080 } }, customFormatScore: 500 },
+                        { id: 1, eventType: 'episodeFileDeleted', date: '2026-09-10T01:00:00Z', sourceTitle: 'A.Bluray', seriesId: 10, episodeId: 1, quality: { quality: { name: 'Bluray-1080p', source: 'bluray', resolution: 1080 } }, customFormatScore: 0, data: { reason: 'Manual' } },
+                        // Case 2: Different episodeId -> never paired.
+                        { id: 4, eventType: 'downloadFolderImported', date: '2026-09-10T02:00:02Z', sourceTitle: 'B.WEBDL', seriesId: 10, episodeId: 3, quality: { quality: { name: 'WEBDL-1080p', source: 'web', resolution: 1080 } }, customFormatScore: 500 },
+                        { id: 3, eventType: 'episodeFileDeleted', date: '2026-09-10T02:00:00Z', sourceTitle: 'B.Bluray', seriesId: 10, episodeId: 2, quality: { quality: { name: 'Bluray-1080p', source: 'bluray', resolution: 1080 } }, customFormatScore: 0, data: { reason: 'Upgrade' } },
+                        // Case 3: Equal CF score -> not caused by CF score increase.
+                        { id: 6, eventType: 'downloadFolderImported', date: '2026-09-10T03:00:02Z', sourceTitle: 'C.WEBDL', seriesId: 10, episodeId: 4, quality: { quality: { name: 'WEBDL-1080p', source: 'web', resolution: 1080 } }, customFormatScore: 100 },
+                        { id: 5, eventType: 'episodeFileDeleted', date: '2026-09-10T03:00:00Z', sourceTitle: 'C.Bluray', seriesId: 10, episodeId: 4, quality: { quality: { name: 'Bluray-1080p', source: 'bluray', resolution: 1080 } }, customFormatScore: 100, data: { reason: 'Upgrade' } },
+                        // Case 4: Resolution upgrade (1080p Bluray -> 2160p WEB-DL) -> not a downgrade.
+                        { id: 8, eventType: 'downloadFolderImported', date: '2026-09-10T04:00:02Z', sourceTitle: 'D.2160p.WEBDL', seriesId: 10, episodeId: 5, quality: { quality: { name: 'WEBDL-2160p', source: 'web', resolution: 2160 } }, customFormatScore: 900 },
+                        { id: 7, eventType: 'episodeFileDeleted', date: '2026-09-10T04:00:00Z', sourceTitle: 'D.1080p.Bluray', seriesId: 10, episodeId: 5, quality: { quality: { name: 'Bluray-1080p', source: 'bluray', resolution: 1080 } }, customFormatScore: 0, data: { reason: 'Upgrade' } }
+                    ]
+                }
+            })
+        );
+
+        const clean = await buildGetProfileIssues([sonarr], { detail: 'full', limit: 20 }, []);
+        expect(clean.items.filter(i => i.kind === 'cf_score_downgrade')).toEqual([]);
+
+        // History read failure degrades `sonarr:history` while preserving static profile findings.
+        const brokenHistory: ServiceAdapter = {
+            id: 'sonarr',
+            type: 'sonarr',
+            testConnection: async () => ({ ok: true, service: 'sonarr', latency_ms: 1 }),
+            getVersion: async () => '4.0.0',
+            readProfileDiagnostics: async () => ({
+                profiles: [{ id: 1, name: 'Broken', minFormatScore: 500, formatItems: [{ name: 'A', score: 100 }] }],
+                formats: [],
+                languages: []
+            }),
+            readHistory: async () => {
+                throw new Error('history endpoint down');
+            }
+        } as unknown as ServiceAdapter;
+
+        const partial = await buildGetProfileIssues([brokenHistory], { detail: 'full', limit: 20 }, []);
+        expect(partial.items.map(i => i.kind)).toEqual(['unreachable_floor']);
+        expect(partial.degraded).toEqual(['sonarr:history']);
+    });
+});

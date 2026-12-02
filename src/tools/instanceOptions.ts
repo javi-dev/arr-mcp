@@ -3,21 +3,79 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { serviceOf, type ServiceId } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
+import { fenceText } from '../core/fence.ts';
 import { logger } from '../core/logger.ts';
 import { humanBytes } from '../core/disks.ts';
-import { READ_ONLY, listText, toolInput } from '../core/shape.ts';
-import { hasMediaAdd, type ServiceAdapter } from '../services/types.ts';
+import { DetailSchema, READ_ONLY, listText, toolInput, type DetailLevel } from '../core/shape.ts';
+import {
+    hasMediaAdd,
+    hasProfileDiagnostics,
+    type ArrCustomFormat,
+    type ArrLanguage,
+    type ArrQualityProfile,
+    type ArrQualityProfileItem,
+    type ArrQualityRef,
+    type ServiceAdapter
+} from '../services/types.ts';
 import { INSTANCE_PARAM_DESCRIPTION } from './resolveInstance.ts';
 
+type ProfileQualityMember = {
+    id?: number;
+    name: string;
+    source?: string;
+    resolution?: number;
+    modifier?: string;
+};
+
+type ProfileQualityTier = {
+    id?: number;
+    name: string;
+    group?: true;
+    qualities?: ProfileQualityMember[];
+    source?: string;
+    resolution?: number;
+    modifier?: string;
+};
+
+type CustomFormatCondition = {
+    name?: string;
+    implementation: string;
+    negate: boolean;
+    required: boolean;
+    fields: Array<{ name: string; value: unknown }>;
+};
+
+type ScoredCustomFormat = {
+    name: string;
+    score: number;
+    conditions?: CustomFormatCondition[];
+};
+
+type QualityProfileOption = {
+    id: number;
+    name: string;
+    upgradeAllowed?: boolean;
+    cutoff?: number;
+    cutoffName?: string;
+    minFormatScore?: number;
+    cutoffFormatScore?: number;
+    minUpgradeFormatScore?: number;
+    /** Enabled quality tiers ordered highest priority first. */
+    qualities?: ProfileQualityTier[];
+    /** Non-zero custom format scores in this profile, strongest first. */
+    customFormatScores?: ScoredCustomFormat[];
+};
+
 /**
- * The values `add_media` and `update_media` refuse to guess at. Paths and tag
- * labels are the **fenced** display forms: these are for reading, and the raw
- * path is only ever posted back inside the write tools, which resolve it
- * themselves.
+ * The values `add_media` and `update_media` refuse to guess at, plus full
+ * quality profile settings when asked with `detail: "full"` or `profile`.
+ * Paths, profile names, custom format names and tag labels are the **fenced**
+ * display forms: these are for reading, and the raw path is only ever posted
+ * back inside the write tools, which resolve it themselves.
  */
 type InstanceOptions = {
     instance: string;
-    qualityProfiles: { id: number; name: string }[];
+    qualityProfiles: QualityProfileOption[];
     /**
      * `unmappedFolders` names folders under this root that the instance
      * associates with no item. Reported here because the root folder read
@@ -30,6 +88,12 @@ type InstanceOptions = {
 };
 
 type AdapterFilter = { service?: ServiceId | undefined; instance?: string | undefined };
+
+type InstanceOptionsFilter = AdapterFilter & {
+    detail?: DetailLevel | undefined;
+    profile?: string | undefined;
+    includeConditions?: boolean | undefined;
+};
 
 /**
  * The adapters one `service`/`instance` pair names. `instance` is the bare
@@ -59,27 +123,189 @@ export function selectAdapters<T extends ServiceAdapter>(adapters: readonly T[],
     return service === undefined ? [...adapters] : adapters.filter(a => a.type === service);
 }
 
+function mapQualityMember(q: ArrQualityRef): ProfileQualityMember {
+    return {
+        ...(q.id === undefined ? {} : { id: q.id }),
+        name: q.name,
+        ...(q.source === undefined ? {} : { source: q.source }),
+        ...(q.resolution === undefined ? {} : { resolution: q.resolution }),
+        ...(q.modifier === undefined ? {} : { modifier: q.modifier })
+    };
+}
+
+/**
+ * Enabled qualities and groups from an *arr profile, reversed from the API's
+ * lowest-first order to highest-priority-first (matching the *arr UI).
+ */
+function enabledQualityTiers(items: readonly ArrQualityProfileItem[] | undefined, service: string): ProfileQualityTier[] | undefined {
+    if (items === undefined) return undefined;
+    const tiers: ProfileQualityTier[] = [];
+    for (const item of items) {
+        if (!item.allowed) continue;
+        if (item.quality !== undefined) {
+            tiers.push(mapQualityMember(item.quality));
+            continue;
+        }
+        const members = item.items
+            .filter(sub => sub.allowed && sub.quality !== undefined)
+            .map(sub => mapQualityMember(sub.quality!));
+        const rawName = item.name ?? (item.id === undefined ? 'group' : `group ${item.id}`);
+        tiers.push({
+            ...(item.id === undefined ? {} : { id: item.id }),
+            name: fenceText(rawName, { service, field: 'qualityGroup' }),
+            group: true,
+            qualities: members
+        });
+    }
+    return tiers.reverse();
+}
+
+/** Resolves a numeric cutoff id against both top-level groups and individual qualities. */
+function resolveCutoffName(
+    cutoff: number | undefined,
+    items: readonly ArrQualityProfileItem[] | undefined,
+    service: string
+): string | undefined {
+    if (cutoff === undefined || items === undefined) return undefined;
+    for (const item of items) {
+        if (item.quality !== undefined && item.quality.id === cutoff) return item.quality.name;
+        if (item.id === cutoff && item.name !== undefined) {
+            return fenceText(item.name, { service, field: 'qualityGroup' });
+        }
+        for (const sub of item.items) {
+            if (sub.quality !== undefined && sub.quality.id === cutoff) return sub.quality.name;
+        }
+    }
+    return undefined;
+}
+
+function mapFormatConditions(
+    cf: ArrCustomFormat | undefined,
+    languages: ReadonlyMap<number, string>,
+    service: string
+): CustomFormatCondition[] | undefined {
+    if (cf === undefined) return undefined;
+    return cf.specifications.map(s => ({
+        ...(s.name === undefined ? {} : { name: fenceText(s.name, { service, field: 'condition' }) }),
+        implementation: s.implementation,
+        negate: s.negate,
+        required: s.required,
+        fields: s.fields.map(f => {
+            if (s.implementation === 'LanguageSpecification' && f.name === 'value' && typeof f.value === 'number') {
+                const lang = languages.get(f.value);
+                if (lang !== undefined) return { name: f.name, value: lang };
+            }
+            if (typeof f.value === 'string' && f.value !== '') {
+                return { name: f.name, value: fenceText(f.value, { service, field: 'conditionField' }) };
+            }
+            return { name: f.name, value: f.value };
+        })
+    }));
+}
+
+function matchesProfileFilter(name: string, id: number | undefined, wanted: string | undefined): boolean {
+    if (wanted === undefined) return true;
+    if (name.toLowerCase() === wanted) return true;
+    return id !== undefined && String(id) === wanted;
+}
+
+function toFullProfileOption(
+    profile: ArrQualityProfile,
+    formatsByName: ReadonlyMap<string, ArrCustomFormat>,
+    languages: ReadonlyMap<number, string>,
+    service: string,
+    includeConditions: boolean
+): QualityProfileOption {
+    const id = profile.id ?? 0;
+    const cutoffName = resolveCutoffName(profile.cutoff, profile.items, service);
+    const qualities = enabledQualityTiers(profile.items, service);
+    const customFormatScores: ScoredCustomFormat[] = profile.formatItems
+        .filter(f => f.score !== 0)
+        .sort((a, b) => Math.abs(b.score) - Math.abs(a.score) || a.name.localeCompare(b.name))
+        .map(f => {
+            const conditions = includeConditions
+                ? mapFormatConditions(formatsByName.get(f.name), languages, service)
+                : undefined;
+            return {
+                name: fenceText(f.name, { service, field: 'customFormat' }),
+                score: f.score,
+                ...(conditions === undefined ? {} : { conditions })
+            };
+        });
+
+    return {
+        id,
+        name: fenceText(profile.name || `profile ${id}`, { service, field: 'name' }),
+        ...(profile.upgradeAllowed === undefined ? {} : { upgradeAllowed: profile.upgradeAllowed }),
+        ...(profile.cutoff === undefined ? {} : { cutoff: profile.cutoff }),
+        ...(cutoffName === undefined ? {} : { cutoffName }),
+        minFormatScore: profile.minFormatScore,
+        ...(profile.cutoffFormatScore === undefined ? {} : { cutoffFormatScore: profile.cutoffFormatScore }),
+        ...(profile.minUpgradeFormatScore === undefined ? {} : { minUpgradeFormatScore: profile.minUpgradeFormatScore }),
+        ...(qualities === undefined ? {} : { qualities }),
+        customFormatScores
+    };
+}
+
 /**
  * Settled per instance, never awaited bare: an instance whose profile list is
  * down is marked degraded and left out, and the others still answer.
  */
 export async function buildInstanceOptions(
     adapters: readonly ServiceAdapter[],
-    filter: AdapterFilter,
-    markDegraded: (id: string) => void
+    filter: InstanceOptionsFilter,
+    markDegraded: (id: string) => void,
+    onProfileSeen?: (name: string) => void
 ): Promise<InstanceOptions[]> {
+    const wantFull = filter.detail === 'full' || filter.profile !== undefined;
+    const wantedProfile = filter.profile?.trim().toLowerCase();
+    const includeConditions = filter.includeConditions === true;
+
     const rows = await Promise.all(
         selectAdapters(adapters, filter).filter(hasMediaAdd).map(async adapter => {
             try {
+                if (wantFull && hasProfileDiagnostics(adapter)) {
+                    const [diag, folders, tags] = await Promise.all([
+                        adapter.readProfileDiagnostics(),
+                        adapter.listRootFolders(),
+                        adapter.listTags()
+                    ]);
+                    for (const p of diag.profiles) {
+                        if (p.name !== '') onProfileSeen?.(p.name);
+                    }
+                    const formatsByName = new Map<string, ArrCustomFormat>(diag.formats.map(f => [f.name, f]));
+                    const languages = new Map<number, string>(diag.languages.map((l: ArrLanguage) => [l.id, l.name]));
+                    const qualityProfiles = diag.profiles
+                        .filter(p => matchesProfileFilter(p.name, p.id, wantedProfile))
+                        .map(p => toFullProfileOption(p, formatsByName, languages, adapter.id, includeConditions));
+                    return [
+                        {
+                            instance: adapter.id,
+                            qualityProfiles,
+                            rootFolders: folders.map(f => ({
+                                path: f.display,
+                                ...(f.freeSpaceBytes === undefined ? {} : { freeSpaceBytes: f.freeSpaceBytes }),
+                                ...(f.unmappedFolders === undefined ? {} : { unmappedFolders: f.unmappedFolders })
+                            })),
+                            tags: tags.map(t => t.display)
+                        }
+                    ];
+                }
+
                 const [profiles, folders, tags] = await Promise.all([
                     adapter.listQualityProfiles(),
                     adapter.listRootFolders(),
                     adapter.listTags()
                 ]);
+                for (const p of profiles) {
+                    if (p.name !== '') onProfileSeen?.(p.name);
+                }
                 return [
                     {
                         instance: adapter.id,
-                        qualityProfiles: profiles.map(p => ({ id: p.id, name: p.display })),
+                        qualityProfiles: profiles
+                            .filter(p => matchesProfileFilter(p.name, p.id, wantedProfile))
+                            .map(p => ({ id: p.id, name: p.display })),
                         rootFolders: folders.map(f => ({
                             path: f.display,
                             ...(f.freeSpaceBytes === undefined ? {} : { freeSpaceBytes: f.freeSpaceBytes }),
@@ -100,12 +326,16 @@ export async function buildInstanceOptions(
 
 const GetInstanceOptionsInput = toolInput({
     service: serviceOf(['radarr', 'sonarr', 'whisparr', 'lidarr']).optional(),
-    instance: z.string().optional().describe(INSTANCE_PARAM_DESCRIPTION)
+    instance: z.string().optional().describe(INSTANCE_PARAM_DESCRIPTION),
+    detail: DetailSchema,
+    profile: z.string().min(1).optional().describe('Filter quality profiles by name or id; implies full profile details.'),
+    include_conditions: z.boolean().optional().describe('With `detail: "full"` or `profile`, include custom format conditions.')
 });
 
 const GetInstanceOptionsOutput = z.looseObject({
     items: z.array(z.unknown()),
-    degraded: z.array(z.string())
+    degraded: z.array(z.string()),
+    note: z.string().optional()
 });
 
 const folderText = (f: InstanceOptions['rootFolders'][number]): string => {
@@ -116,8 +346,23 @@ const folderText = (f: InstanceOptions['rootFolders'][number]): string => {
     return notes.length === 0 ? f.path : `${f.path} (${notes.join(', ')})`;
 };
 
+const profileText = (p: QualityProfileOption): string => {
+    const parts: string[] = [];
+    if (p.upgradeAllowed !== undefined) parts.push(p.upgradeAllowed ? 'upgrades on' : 'upgrades off');
+    if (p.cutoffName !== undefined) parts.push(`cutoff ${p.cutoffName}`);
+    else if (p.cutoff !== undefined) parts.push(`cutoff #${p.cutoff}`);
+    if (p.minFormatScore !== undefined) parts.push(`min CF ${p.minFormatScore}`);
+    if (p.cutoffFormatScore !== undefined) parts.push(`cutoff CF ${p.cutoffFormatScore}`);
+    if (p.minUpgradeFormatScore !== undefined) parts.push(`min upgrade CF ${p.minUpgradeFormatScore}`);
+    if (p.qualities !== undefined) parts.push(`${p.qualities.length} quality tier(s)`);
+    if (p.customFormatScores !== undefined && p.customFormatScores.length > 0) {
+        parts.push(`${p.customFormatScores.length} scored CF(s)`);
+    }
+    return parts.length === 0 ? `${p.name} (${p.id})` : `${p.name} (${p.id}: ${parts.join(', ')})`;
+};
+
 const optionsLine = (o: InstanceOptions): string =>
-    `${o.instance} (profiles: ${o.qualityProfiles.map(p => `${p.name} (${p.id})`).join(', ') || 'none'}; root folders: ${o.rootFolders.map(folderText).join(', ') || 'none'}; tags: ${o.tags.join(', ') || 'none'})`;
+    `${o.instance} (profiles: ${o.qualityProfiles.map(profileText).join(', ') || 'none'}; root folders: ${o.rootFolders.map(folderText).join(', ') || 'none'}; tags: ${o.tags.join(', ') || 'none'})`;
 
 export function registerGetInstanceOptions(server: McpServer, adapters: readonly ServiceAdapter[]): void {
     server.registerTool(
@@ -126,19 +371,40 @@ export function registerGetInstanceOptions(server: McpServer, adapters: readonly
             title: 'Instance options',
             annotations: READ_ONLY,
             description:
-                'Quality profiles, root folders and tags of each {{and: radarr=Radarr; sonarr=Sonarr; whisparr=Whisparr; lidarr=Lidarr}} instance: the values add_media and update_media need, so read them here, never guess. For health use get_stack_health. One row per instance: profiles with ids, root folders with free space and `unmappedFolders`, tags. An instance whose read fails is in `degraded`; an unknown `instance` is refused with the valid ones.',
+                'Quality profiles, root folders and tags of each {{and: radarr=Radarr; sonarr=Sonarr; whisparr=Whisparr; lidarr=Lidarr}} instance: the values add_media and update_media need, so read them here, never guess. For health use get_stack_health. At `detail: "full"` or with `profile`, each quality profile also carries enabled qualities in priority order, upgrade/cutoff settings, custom format score thresholds, non-zero custom format scores, and (with `include_conditions: true`) format conditions. Field reference: arr://docs/get_instance_options.',
             inputSchema: GetInstanceOptionsInput,
             outputSchema: GetInstanceOptionsOutput
         },
-        async ({ service, instance }) => {
+        async ({ service, instance, detail, profile, include_conditions }) => {
             const degraded: string[] = [];
-            const items = await buildInstanceOptions(adapters, { service, instance }, id => {
-                if (!degraded.includes(id)) degraded.push(id);
-            });
-            const summary = `${items.length} instance(s)${degraded.length === 0 ? '' : `; unavailable: ${degraded.join(', ')}`}.`;
+            const seenProfiles = new Set<string>();
+            const items = await buildInstanceOptions(
+                adapters,
+                {
+                    service,
+                    instance,
+                    detail: detail ?? 'standard',
+                    profile,
+                    includeConditions: include_conditions
+                },
+                id => {
+                    if (!degraded.includes(id)) degraded.push(id);
+                },
+                name => {
+                    seenProfiles.add(name);
+                }
+            );
+            const matchedAny = items.some(i => i.qualityProfiles.length > 0);
+            const note =
+                profile !== undefined && !matchedAny && seenProfiles.size > 0
+                    ? `No instance checked has a quality profile matching "${shownValue(profile)}". Available: ${[...seenProfiles].sort().join(', ')}.`
+                    : undefined;
+            const summary =
+                `${items.length} instance(s)${degraded.length === 0 ? '' : `; unavailable: ${degraded.join(', ')}`}.` +
+                (note === undefined ? '' : ` ${note}`);
             return {
                 content: [{ type: 'text', text: listText(summary, items.map(optionsLine), line => line) }],
-                structuredContent: { items, degraded }
+                structuredContent: { items, degraded, ...(note === undefined ? {} : { note }) }
             };
         }
     );

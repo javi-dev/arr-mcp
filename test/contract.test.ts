@@ -189,7 +189,25 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 path: '/api/v3/qualityprofile',
                 method: 'get',
                 fixture: 'test/fixtures/radarr/qualityprofile.json',
-                fields: ['id', 'name', 'minFormatScore', 'formatItems', 'formatItems.name', 'formatItems.score']
+                fields: [
+                    'id',
+                    'name',
+                    'upgradeAllowed',
+                    'cutoff',
+                    'minFormatScore',
+                    'cutoffFormatScore',
+                    'minUpgradeFormatScore',
+                    'items',
+                    'items.allowed',
+                    'items.quality.id',
+                    'items.quality.name',
+                    'items.quality.source',
+                    'items.quality.resolution',
+                    'items.quality.modifier',
+                    'formatItems',
+                    'formatItems.name',
+                    'formatItems.score'
+                ]
             },
             {
                 path: '/api/v3/blocklist',
@@ -296,7 +314,28 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 path: '/api/v3/episodefile',
                 method: 'get',
                 fixture: 'test/fixtures/sonarr/episodefile.json',
-                fields: ['id', 'seasonNumber', 'size']
+                fields: ['id', 'seasonNumber', 'size', 'quality.quality.name', 'customFormats', 'customFormats.name', 'customFormatScore']
+            },
+            {
+                path: '/api/v3/qualityprofile',
+                method: 'get',
+                fixture: 'test/fixtures/sonarr/qualityprofile.json',
+                fields: [
+                    'id',
+                    'name',
+                    'upgradeAllowed',
+                    'cutoff',
+                    'minFormatScore',
+                    'cutoffFormatScore',
+                    'minUpgradeFormatScore',
+                    'items',
+                    'items.allowed',
+                    'items.quality.id',
+                    'items.quality.name',
+                    'items.quality.source',
+                    'items.quality.resolution',
+                    'formatItems'
+                ]
             },
             { fixture: 'test/fixtures/sonarr/series-lookup.json', fields: ['title', 'tvdbId'] },
             {
@@ -362,7 +401,7 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 path: '/api/v3/episodefile',
                 method: 'get',
                 fixture: 'test/fixtures/whisparr/episodefile.json',
-                fields: ['id', 'seasonNumber', 'size']
+                fields: ['id', 'seasonNumber', 'size', 'quality.quality.name', 'customFormats', 'customFormatScore']
             },
             {
                 // Flat fields only. Unlike Sonarr's, a Whisparr queue record
@@ -429,7 +468,19 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 path: '/api/v1/qualityprofile',
                 method: 'get',
                 fixture: 'test/fixtures/lidarr/qualityprofile.json',
-                fields: ['id', 'name']
+                fields: [
+                    'id',
+                    'name',
+                    'upgradeAllowed',
+                    'cutoff',
+                    'minFormatScore',
+                    'cutoffFormatScore',
+                    'items',
+                    'items.allowed',
+                    'items.quality.id',
+                    'items.quality.name',
+                    'formatItems'
+                ]
             },
             {
                 // `readArrQueue` with `kind: 'artist'`. `artistId` is what
@@ -469,6 +520,9 @@ const CONTRACTS: Record<string, ServiceContract> = {
                     'records.artistId',
                     'records.albumId',
                     'records.quality.quality.name',
+                    'records.customFormats',
+                    'records.customFormats.name',
+                    'records.customFormatScore',
                     'records.data'
                 ]
             },

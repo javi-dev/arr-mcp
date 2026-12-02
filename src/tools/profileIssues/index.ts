@@ -19,7 +19,20 @@ import {
     type DetailLevel
 } from '../../core/shape.ts';
 import type { ProfilarrArrEntry, ProfilarrArrStatus, ProfilarrDrift } from '../../services/profilarr.ts';
-import { hasProfileDiagnostics, type ProfileDiagnosticsCapable, type ServiceAdapter } from '../../services/types.ts';
+import {
+    hasHistory,
+    hasLibrary,
+    hasProfileDiagnostics,
+    type ProfileDiagnosticsCapable,
+    type ServiceAdapter
+} from '../../services/types.ts';
+import {
+    downgradeRiskFindings,
+    historyDowngradeFindings,
+    pairUpgradeDowngrades,
+    type DowngradeEvidence,
+    type MediaProfileInfo
+} from './downgrades.ts';
 import {
     dialectFindings,
     floorFindings,
@@ -32,16 +45,20 @@ import {
 
 type ArrServiceType = 'radarr' | 'sonarr' | 'whisparr' | 'lidarr';
 
+/** One page of newest history rows per Radarr/Sonarr instance for downgrade detection. */
+const HISTORY_SCAN_LIMIT = 200;
+
 type ProfileIssue = {
     service: ArrServiceType;
     instance?: string;
-    /** Absent for `profilarr_drift`, which is instance-scoped rather than
-     *  about any one quality profile. */
+    /** Absent for `profilarr_drift`, and for a history downgrade whose item's profile could not be resolved. */
     profile?: string;
     kind: FindingKind;
     confidence: Confidence;
     detail: string;
     remedy?: string;
+    /** Present on `cf_score_downgrade` findings: previous and replacement releases, qualities, sources and CF scores. */
+    downgrade?: DowngradeEvidence;
 };
 
 type GetProfileIssuesResult = {
@@ -73,10 +90,10 @@ export const NO_MATCHING_INSTANCE_NOTE =
     'The `service`/`instance` filter matched no configured instance, so this empty result is the filter excluding ' +
     'everything, not a clean bill of health.';
 
-/** `remedy` is dropped at `minimal`; it is guidance, not the finding itself. */
+/** `remedy` and `downgrade` are dropped at `minimal`; the concise `detail` line keeps the summary. */
 const project = (issue: ProfileIssue, detail: DetailLevel): ProfileIssue => {
     if (detail !== 'minimal') return issue;
-    const { remedy: _r, ...rest } = issue;
+    const { remedy: _r, downgrade: _d, ...rest } = issue;
     return rest;
 };
 
@@ -247,12 +264,14 @@ export async function buildGetProfileIssues(
             for (const p of data.profiles) seenNames.add(p.name);
             if (profiles.length > 0) profileFound = true;
 
+            const service = adapter.type as ArrServiceType;
             for (const profile of profiles) {
                 const findings = [
                     ...floorFindings(profile),
                     ...subsetFindings(profile, data.formats),
                     ...languagePreferenceFindings(profile, data.formats),
-                    ...dialectFindings(profile, data.formats, languages)
+                    ...dialectFindings(profile, data.formats, languages),
+                    ...downgradeRiskFindings(profile, data.formats, service)
                 ];
                 for (const { change, ...f } of findings) {
                     if (change !== undefined && (f.kind === 'unreachable_floor' || f.kind === 'knife_edge_floor')) {
@@ -260,11 +279,58 @@ export async function buildGetProfileIssues(
                     }
                     items.push({
                         ...f,
-                        remedy: `${profileOwner(adapter.type as ArrServiceType)}, ${f.remedy}`,
-                        service: adapter.type as ArrServiceType,
+                        remedy: `${profileOwner(service)}, ${f.remedy}`,
+                        service,
                         ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
                         profile: profile.name
                     });
+                }
+            }
+
+            if ((service === 'radarr' || service === 'sonarr') && hasHistory(adapter)) {
+                try {
+                    const read = await adapter.readHistory({ want: HISTORY_SCAN_LIMIT });
+                    const entries = Array.isArray(read) ? read : read.items;
+                    const pairs = pairUpgradeDowngrades(entries, service);
+                    if (pairs.length > 0) {
+                        const profileByMediaId = new Map<string, MediaProfileInfo>();
+                        if (hasLibrary(adapter)) {
+                            try {
+                                const library = await adapter.listLibrary();
+                                for (const row of library) {
+                                    const id = row.acquisition?.id;
+                                    if (id === undefined) continue;
+                                    profileByMediaId.set(id, {
+                                        ...(row.acquisition?.qualityProfileId === undefined
+                                            ? {}
+                                            : { profileId: row.acquisition.qualityProfileId }),
+                                        ...(row.acquisition?.qualityProfile === undefined
+                                            ? {}
+                                            : { profileName: row.acquisition.qualityProfile })
+                                    });
+                                }
+                            } catch (err) {
+                                logger.warn({ service: adapter.id, err }, 'library read failed during downgrade check; continuing without item profiles');
+                            }
+                        }
+                        const downgrades = historyDowngradeFindings(pairs, data.profiles, profileByMediaId);
+                        for (const dg of downgrades) {
+                            if (wanted !== undefined && dg.profile?.toLowerCase() !== wanted) continue;
+                            items.push({
+                                service,
+                                ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
+                                ...(dg.profile === undefined ? {} : { profile: dg.profile }),
+                                kind: dg.kind,
+                                confidence: dg.confidence,
+                                detail: dg.detail,
+                                remedy: `${profileOwner(service)}, ${dg.remedy}`,
+                                downgrade: dg.downgrade
+                            });
+                        }
+                    }
+                } catch (err) {
+                    logger.warn({ service: adapter.id, err }, 'history read failed during downgrade check; degrading');
+                    degraded.push(`${adapter.id}:history`);
                 }
             }
         })
@@ -331,9 +397,9 @@ async function fixSteps(fixable: readonly Fixable[], adapters: readonly ServiceA
 const summarizeProfileIssues = (result: GetProfileIssuesResult, arrInstanceCount: number): string => {
     if (arrInstanceCount === 0) return result.note ?? '';
     const withNote = (text: string): string => (result.note === undefined ? text : `${text} ${result.note}`);
-    // Profilarr can degrade alongside the arr adapters; only an all-arr outage
-    // means no profile diagnostics at all, so it is counted on its own here.
-    const arrDegraded = result.degraded.filter(id => id !== 'profilarr');
+    // Profilarr and scoped sub-reads (like `sonarr:history`) can degrade alongside
+    // the arr adapters; only an all-arr outage means no profile diagnostics at all.
+    const arrDegraded = result.degraded.filter(id => id !== 'profilarr' && !id.includes(':'));
     if (arrDegraded.length > 0 && arrDegraded.length === arrInstanceCount)
         return withNote(`${arrDegraded.join(', ')} could not be reached; no profile diagnostics available.`);
     const counts = `${result.returned} of ${result.total} issue(s) found${result.degraded.length > 0 ? `. ${result.degraded.join(', ')} could not be reached` : ''}.`;
@@ -370,16 +436,14 @@ export function registerGetProfileIssues(
             title: 'Profile issues',
             annotations: READ_ONLY,
             description:
-                'Faults in {{and: radarr=Radarr; sonarr=Sonarr; whisparr=Whisparr; lidarr=Lidarr}} quality profiles: a ' +
-                'minimum custom format score nothing can reach, a score set exactly on the edge, a narrower ' +
-                'language format scored while a wider one sits at zero, a scored language the minimum does not ' +
-                'enforce, a dialect sibling left uncovered[[profilarr: , and Profilarr-reported drift between its saved ' +
-                'profiles and what an instance actually holds]]. Each profile is checked on its own, so a finding ' +
-                'on some profiles says nothing about which others score the same format. Drift findings are ' +
-                'instance-scoped, not tied to any one profile, and are unaffected by the `profile` filter. ' +
-                'Read-only: every `remedy` is a change to make in [[profilarr: Profilarr when it syncs that profile, or in ]]' +
-                'the arr itself[[profilarr:  when it does not]]; a floor fix_profile can fix comes back as a step in `next_steps`. Use it when a profile grabs the wrong release or ' +
-                'never upgrades; why one title is missing is diagnose_media.',
+                'Faults in {{and: radarr=Radarr; sonarr=Sonarr; whisparr=Whisparr; lidarr=Lidarr}} quality profiles: ' +
+                'unreachable or knife-edge minimum scores, narrow language formats scored over wider ones, unscored ' +
+                'dialect siblings, quality grouping or negative scores that let lower sources outrank higher ones' +
+                '[[radarr|sonarr: , recent {{and: radarr=Radarr; sonarr=Sonarr}} upgrades that downgraded quality purely on custom format score]]' +
+                '[[profilarr: , and Profilarr-reported drift]]. ' +
+                'Read-only: `remedy` names what to change in [[profilarr: Profilarr when synced, or ]]the arr; ' +
+                'fixable floors also return a fix_profile step in `next_steps`. Use when a profile grabs wrong ' +
+                'releases, downgrades on score, or never upgrades; missing titles are diagnose_media. Field reference: arr://docs/get_profile_issues.',
             outputSchema: GetProfileIssuesOutput,
             inputSchema: GetProfileIssuesInput
         },
