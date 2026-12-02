@@ -3,7 +3,14 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import { fenceText } from '../core/fence.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { assertValidTagLabel, createArrTagsInOrder, formatTagUsage, isValidTagLabel } from '../services/arrTags.ts';
+import { checkPermission, type PermissionSource } from '../core/permissions.ts';
+import {
+    assertValidTagLabel,
+    createArrTagsInOrder,
+    formatTagUsage,
+    isUncertainArrWriteError,
+    isValidTagLabel
+} from '../services/arrTags.ts';
 import {
     hasTagManagement,
     type ServiceAdapter,
@@ -228,6 +235,7 @@ async function planCreate(
 
 async function planRename(
     adapter: TagManageable,
+    permissions: PermissionSource,
     args: { id?: number | undefined; label?: string | undefined; labels?: string[] | undefined; new_label?: string | undefined }
 ): Promise<WritePlan<RenameBound>> {
     if (args.labels !== undefined) {
@@ -270,12 +278,25 @@ async function planRename(
         );
     }
 
+    const legacyLabel = !isValidTagLabel(existing.label);
+    if (legacyLabel) {
+        const verdict = checkPermission(permissions, adapter.id, 'destructive');
+        if (!verdict.allowed) {
+            throw new ServiceError(
+                'PermissionDenied',
+                adapter.id,
+                `${verdict.reason} (renaming legacy tag #${existing.id} ${existing.display} outside ^[a-z0-9-]+$ may be irreversible and requires destructive permission on ${adapter.id})`,
+                { remedy: verdict.remedy }
+            );
+        }
+    }
+
     const usageLine =
         existing.usage.total === 0
             ? 'Reported by /tag/detail as referenced by no items or rules.'
             : `Reported by /tag/detail as referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total). All existing references stay attached to tag #${existing.id} under the new label.`;
 
-    const reversibilityLine = isValidTagLabel(existing.label)
+    const reversibilityLine = !legacyLabel
         ? `Reversible by renaming tag #${existing.id} back to ${existing.display}.`
         : `Note: the current label ${existing.display} does not match ^[a-z0-9-]+$, so it may not be restorable after the rename (manage_tag cannot set it, and current service versions may reject it too).`;
 
@@ -370,7 +391,7 @@ export function registerManageTag(
 
         async plan(args, adapter): Promise<WritePlan<ManageTagBound>> {
             if (args.action === 'create') return planCreate(adapter, args);
-            if (args.action === 'rename') return planRename(adapter, args);
+            if (args.action === 'rename') return planRename(adapter, context.permissions, args);
             return planDelete(adapter, args);
         },
 
@@ -405,17 +426,27 @@ export function registerManageTag(
             }
 
             if (bound.action === 'rename') {
-                const renamed = await adapter.renameTag(bound.tagId, bound.newLabel);
-                return {
-                    renamed: {
-                        id: renamed.id,
-                        from: fenceText(bound.currentLabel, { service: adapter.id, field: 'label' }),
-                        to: renamed.display
-                    }
-                };
+                try {
+                    const renamed = await adapter.renameTag(bound.tagId, bound.newLabel);
+                    return {
+                        renamed: {
+                            id: renamed.id,
+                            from: fenceText(bound.currentLabel, { service: adapter.id, field: 'label' }),
+                            to: renamed.display
+                        }
+                    };
+                } catch (err) {
+                    if (isUncertainArrWriteError(err)) context.library.invalidate();
+                    throw err;
+                }
             }
 
-            await adapter.deleteTag(bound.tagId);
+            try {
+                await adapter.deleteTag(bound.tagId);
+            } catch (err) {
+                if (isUncertainArrWriteError(err)) context.library.invalidate();
+                throw err;
+            }
             return {
                 deleted: `${adapter.id}:${bound.tagId}`,
                 label: fenceText(bound.label, { service: adapter.id, field: 'label' })

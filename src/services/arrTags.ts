@@ -164,37 +164,54 @@ export async function readArrTagDetails(http: ServiceHttp, service: string): Pro
         }));
 }
 
-export async function createArrTag(http: ServiceHttp, service: string, label: string): Promise<Tag> {
-    assertValidTagLabel(service, label);
-    const created = await http.post<RawTag>(`${http.apiRoot}/tag`, { label });
-    if (typeof created?.id !== 'number' || !Number.isInteger(created.id) || created.id <= 0) {
-        throw new ServiceError('UpstreamError', service, `${service} returned no id for the created tag "${label}"`, {
-            remedy: 'It may still have been created. Check get_instance_options before trying again.',
-            ambiguous: true
-        });
-    }
-    const actualLabel = typeof created.label === 'string' && created.label !== '' ? created.label : label;
-    return {
-        id: created.id,
-        label: actualLabel,
-        display: fenceText(actualLabel, { service, field: 'label' })
-    };
-}
-
 /**
  * True when an error from a mutating *arr request leaves the remote outcome
- * uncertain (transport timeout/drop, unreadable 2xx body, or gateway 502/503/504).
+ * uncertain (ambiguous transport errors such as timeout, dropped connection,
+ * unreadable 2xx or 408/502/504/522/524, plus HTTP 503).
  */
 export function isUncertainArrWriteError(err: unknown): boolean {
-    return (
-        isAmbiguousTransportError(err) ||
-        (err instanceof ServiceError && (err.ambiguous === true || err.status === 503))
-    );
+    return isAmbiguousTransportError(err) || (err instanceof ServiceError && err.status === 503);
+}
+
+async function runTagMutation<T>(fn: () => Promise<T>, onMutated?: () => void): Promise<T> {
+    try {
+        const res = await fn();
+        onMutated?.();
+        return res;
+    } catch (err) {
+        if (isUncertainArrWriteError(err)) onMutated?.();
+        throw err;
+    }
+}
+
+export async function createArrTag(
+    http: ServiceHttp,
+    service: string,
+    label: string,
+    onMutated?: () => void
+): Promise<Tag> {
+    assertValidTagLabel(service, label);
+    return runTagMutation(async () => {
+        const created = await http.post<RawTag>(`${http.apiRoot}/tag`, { label });
+        if (typeof created?.id !== 'number' || !Number.isInteger(created.id) || created.id <= 0) {
+            throw new ServiceError('UpstreamError', service, `${service} returned no id for the created tag "${label}"`, {
+                remedy: 'It may still have been created. Check get_instance_options before trying again.',
+                ambiguous: true
+            });
+        }
+        const actualLabel = typeof created.label === 'string' && created.label !== '' ? created.label : label;
+        return {
+            id: created.id,
+            label: actualLabel,
+            display: fenceText(actualLabel, { service, field: 'label' })
+        };
+    }, onMutated);
 }
 
 /**
  * Creates tags sequentially, preserving `ServiceError.kind`, `detail`, `status`,
- * `ambiguous` and `cause` if a later tag fails while naming every tag already created.
+ * `ambiguous` and `cause` if any tag fails or ends with an uncertain outcome
+ * while naming every tag already created.
  */
 export async function createArrTagsInOrder(
     adapter: TagManageCapable & { readonly id: string },
@@ -206,11 +223,24 @@ export async function createArrTagsInOrder(
         try {
             created.push(await adapter.createTag(label));
         } catch (err) {
-            if (created.length === 0) throw err;
-            const done = created.map(t => `${t.display} (id ${t.id})`).join(', ');
+            const uncertain = isUncertainArrWriteError(err);
+            if (created.length === 0 && !uncertain) throw err;
             const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
             const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
-            const uncertain = isUncertainArrWriteError(err);
+            if (created.length === 0) {
+                throw new ServiceError(
+                    kind,
+                    adapter.id,
+                    `creating tag "${label}" ended with an uncertain outcome: ${detail}`,
+                    {
+                        remedy: `Tag "${label}" may still have been created; check get_instance_options before retrying.`,
+                        ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                        ambiguous: true,
+                        cause: err
+                    }
+                );
+            }
+            const done = created.map(t => `${t.display} (id ${t.id})`).join(', ');
             throw new ServiceError(
                 kind,
                 adapter.id,
@@ -231,43 +261,58 @@ export async function createArrTagsInOrder(
     return created;
 }
 
-export async function renameArrTag(http: ServiceHttp, service: string, id: number, label: string): Promise<Tag> {
+export async function renameArrTag(
+    http: ServiceHttp,
+    service: string,
+    id: number,
+    label: string,
+    onMutated?: () => void
+): Promise<Tag> {
     assertValidTagLabel(service, label, 'new_label');
     if (!Number.isInteger(id) || id <= 0) {
         throw new ServiceError('InvalidRequest', service, `"${id}" is not a valid tag id`, {
             remedy: 'Pass a positive integer tag id.'
         });
     }
-    const updated = await http.put<RawTag>(`${http.apiRoot}/tag/${id}`, { id, label });
-    const actualId = typeof updated?.id === 'number' && Number.isInteger(updated.id) && updated.id > 0 ? updated.id : id;
-    const actualLabel = typeof updated?.label === 'string' && updated.label !== '' ? updated.label : label;
-    return {
-        id: actualId,
-        label: actualLabel,
-        display: fenceText(actualLabel, { service, field: 'label' })
-    };
+    return runTagMutation(async () => {
+        const updated = await http.put<RawTag>(`${http.apiRoot}/tag/${id}`, { id, label });
+        const actualId = typeof updated?.id === 'number' && Number.isInteger(updated.id) && updated.id > 0 ? updated.id : id;
+        const actualLabel = typeof updated?.label === 'string' && updated.label !== '' ? updated.label : label;
+        return {
+            id: actualId,
+            label: actualLabel,
+            display: fenceText(actualLabel, { service, field: 'label' })
+        };
+    }, onMutated);
 }
 
 /**
  * Radarr, Sonarr and Lidarr (`TagService.Delete`) refuse deleting any tag still
  * referenced by items, rules or (on Lidarr) root-folder defaults with HTTP 409.
  */
-export async function deleteArrTag(http: ServiceHttp, service: string, id: number): Promise<void> {
+export async function deleteArrTag(
+    http: ServiceHttp,
+    service: string,
+    id: number,
+    onMutated?: () => void
+): Promise<void> {
     if (!Number.isInteger(id) || id <= 0) {
         throw new ServiceError('InvalidRequest', service, `"${id}" is not a valid tag id`, {
             remedy: 'Pass a positive integer tag id.'
         });
     }
-    try {
-        await http.delete(`${http.apiRoot}/tag/${id}`);
-    } catch (err) {
-        if (err instanceof ServiceError && err.status === 409) {
-            throw new ServiceError('InvalidRequest', service, `cannot delete tag #${id}: ${service} reports it is still in use`, {
-                status: err.status,
-                cause: err,
-                remedy: 'Remove this tag from every referencing item, rule or root-folder default first (use update_media for library items), then delete it.'
-            });
+    return runTagMutation(async () => {
+        try {
+            await http.delete(`${http.apiRoot}/tag/${id}`);
+        } catch (err) {
+            if (err instanceof ServiceError && err.status === 409) {
+                throw new ServiceError('InvalidRequest', service, `cannot delete tag #${id}: ${service} reports it is still in use`, {
+                    status: err.status,
+                    cause: err,
+                    remedy: 'Remove this tag from every referencing item, rule or root-folder default first (use update_media for library items), then delete it.'
+                });
+            }
+            throw err;
         }
-        throw err;
-    }
+    }, onMutated);
 }

@@ -293,20 +293,15 @@ export class RadarrAdapter
     }
 
     async createTag(label: string): Promise<Tag> {
-        const tag = await createArrTag(this.http, this.id, label);
-        this.libraryCache.clear();
-        return tag;
+        return createArrTag(this.http, this.id, label, () => this.libraryCache.clear());
     }
 
     async renameTag(id: number, label: string): Promise<Tag> {
-        const tag = await renameArrTag(this.http, this.id, id, label);
-        this.libraryCache.clear();
-        return tag;
+        return renameArrTag(this.http, this.id, id, label, () => this.libraryCache.clear());
     }
 
     async deleteTag(id: number): Promise<void> {
-        await deleteArrTag(this.http, this.id, id);
-        this.libraryCache.clear();
+        return deleteArrTag(this.http, this.id, id, () => this.libraryCache.clear());
     }
 
     async readProfileDiagnostics(): Promise<ProfileDiagnosticsData> {

@@ -38,6 +38,7 @@ function mockArr(opts: {
     failRenameStatus?: number;
     failDeleteStatus?: number;
     createResponse?: (label: string, nextId: number) => Response;
+    renameResponse?: () => Response;
 } = {}) {
     const apiRoot = opts.apiRoot ?? '/api/v3';
     const tags: TagRow[] = [...(opts.tags ?? [{ id: 1, label: '4k' }, { id: 2, label: 'kids' }])];
@@ -56,6 +57,9 @@ function mockArr(opts: {
         const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
         sent.push({ path: url.pathname, method, body });
 
+        if (url.pathname === `${apiRoot}/movie` && method === 'GET') {
+            return jsonResponse([]);
+        }
         if (url.pathname === `${apiRoot}/tag` && method === 'GET') {
             return jsonResponse(tags);
         }
@@ -77,6 +81,9 @@ function mockArr(opts: {
         }
         const tagIdMatch = new RegExp(`^${apiRoot}/tag/(\\d+)$`).exec(url.pathname);
         if (tagIdMatch !== null && method === 'PUT') {
+            if (opts.renameResponse !== undefined) {
+                return opts.renameResponse();
+            }
             if (opts.failRenameStatus !== undefined) {
                 return jsonResponse([{ propertyName: 'Label', errorMessage: 'Duplicate tag label' }], opts.failRenameStatus);
             }
@@ -268,6 +275,21 @@ describe('manage_tag create', () => {
             remedy: expect.stringContaining('get_instance_options')
         });
         expect(hAmb.invalidate).toHaveBeenCalledTimes(1);
+
+        // Uncertain 503 on the first/only POST /tag also marks ambiguous and directs caller to get_instance_options.
+        const mFirst = mockArr({
+            tags: [],
+            details: [],
+            createResponse: () => jsonResponse({ message: 'service unavailable' }, 503)
+        });
+        const hFirst = harness({ adapters: [new RadarrAdapter(keyed(7878), mFirst.impl)] });
+        await expect(apply(hFirst, { service: 'radarr', action: 'create', label: 'only-tag' })).rejects.toMatchObject({
+            ambiguous: true,
+            status: 503,
+            detail: expect.stringMatching(/^creating tag "only-tag" ended with an uncertain outcome/),
+            remedy: expect.stringContaining('get_instance_options')
+        });
+        expect(hFirst.invalidate).toHaveBeenCalledTimes(1);
     });
 
     it('fails cleanly when POST /tag returns no valid positive id', async () => {
@@ -395,17 +417,46 @@ describe('manage_tag rename', () => {
         const noop = await h.call({ service: 'lidarr', action: 'rename', id: 8, new_label: 'music-new' });
         expect(noop.structuredContent.noop).toBe(true);
 
-        // Legacy Lidarr label outside ^[a-z0-9-]+$ gets a qualified reversibility note instead of promising rename-back.
+        // Legacy Lidarr label outside ^[a-z0-9-]+$ requires destructive permission and gets a qualified reversibility note.
         const legacyMock = mockArr({
             apiRoot: '/api/v1',
             details: [{ id: 9, label: 'chamber music', artistIds: [] }]
         });
-        const hLegacy = harness({ adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)] });
+        const hLegacySafeOnly = harness({
+            adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)],
+            permissions: { lidarr: tiered(true, false) }
+        });
+        await expect(
+            hLegacySafeOnly.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' })
+        ).rejects.toMatchObject({ kind: 'PermissionDenied' });
+        expect(legacyMock.sent.filter(r => r.method === 'PUT')).toEqual([]);
+
+        const hLegacy = harness({
+            adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)],
+            permissions: { lidarr: tiered(true, true) }
+        });
         const legacyPreview = await hLegacy.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' });
         const legacyEffects = legacyPreview.structuredContent.effects.join(' ');
         expect(legacyEffects).toContain('may not be restorable');
         expect(legacyEffects).toContain('manage_tag cannot set it');
         expect(legacyEffects).not.toContain('Reversible by renaming');
+
+        // Uncertain rename response (unreadable 200) clears both adapter libraryCache and merged library cache.
+        const uncRenameMock = mockArr({
+            details: [{ id: 1, label: 'old-tag', movieIds: [] }],
+            renameResponse: () => new Response('not-json', { status: 200 })
+        });
+        const uncAdapter = new RadarrAdapter(keyed(7878), uncRenameMock.impl);
+        await uncAdapter.listLibrary();
+        const movieGetsBefore = uncRenameMock.sent.filter(r => r.path === '/api/v3/movie' && r.method === 'GET').length;
+        const hUnc = harness({ adapters: [uncAdapter] });
+        await expect(
+            apply(hUnc, { service: 'radarr', action: 'rename', id: 1, new_label: 'new-tag' })
+        ).rejects.toMatchObject({ ambiguous: true });
+        expect(hUnc.invalidate).toHaveBeenCalledTimes(1);
+        await uncAdapter.listLibrary();
+        const movieGetsAfter = uncRenameMock.sent.filter(r => r.path === '/api/v3/movie' && r.method === 'GET').length;
+        expect(movieGetsAfter).toBe(movieGetsBefore + 1);
     });
 
     it('rejects a stale confirm token on rename when usage changes and surfaces upstream PUT failures', async () => {
