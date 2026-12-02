@@ -91,9 +91,12 @@ const KNOWN_DETAIL_KEYS = new Set<string>(['id', 'label', ...USAGE_SPECS.flatMap
 
 const countIds = (ids: unknown): number => (Array.isArray(ids) ? ids.length : 0);
 
+/** True when `label` matches the *arr tag format (`^[a-z0-9-]+$`). */
+export const isValidTagLabel = (label: string): boolean => TAG_LABEL_PATTERN.test(label);
+
 /** Validates a tag label against the *arr tag format (`^[a-z0-9-]+$`). */
 export function assertValidTagLabel(service: string, label: string, field = 'label'): string {
-    if (!TAG_LABEL_PATTERN.test(label)) {
+    if (!isValidTagLabel(label)) {
         throw new ServiceError(
             'InvalidRequest',
             service,

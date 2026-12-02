@@ -2535,6 +2535,7 @@ export interface TagManageCapable {
 }
 
 export const hasTagManagement = (a: ServiceAdapter): a is ServiceAdapter & TagManageCapable =>
+    typeof (a as Partial<TagManageCapable>).listTags === 'function' &&
     typeof (a as Partial<TagManageCapable>).createTag === 'function' &&
     typeof (a as Partial<TagManageCapable>).renameTag === 'function' &&
     typeof (a as Partial<TagManageCapable>).deleteTag === 'function' &&

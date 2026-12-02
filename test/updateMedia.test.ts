@@ -477,7 +477,7 @@ describe('update_media create_missing_tags', () => {
                 : resource === 'series'
                   ? { ...SERIES, tags: [] }
                   : { id: 21, artistName: 'Artist 1', monitored: true, qualityProfileId: 4, metadataProfileId: 1, monitorNewItems: 'all', tags: [] });
-        const tags = [...(opts.initialTags ?? TAGS)];
+        const tags = (opts.initialTags ?? TAGS).map(t => ({ ...t }));
         let nextId = Math.max(0, ...tags.map(t => t.id)) + 1;
         let putSucceeded = false;
         const sent: { path: string; method: string; body: Record<string, unknown> | undefined }[] = [];
@@ -743,6 +743,38 @@ describe('update_media create_missing_tags', () => {
         expect(raceStack.sent.filter(r => r.method === 'PUT')).toEqual([]);
         expect(hRace.invalidate).toHaveBeenCalledTimes(1);
 
+        // External client renames an existing tag while POST /tag is running -> aborts before PUT /editor.
+        const tagDefRace = tagWritableStack({
+            onTagCreated: () => {
+                tagDefRace.tags[0]!.label = 'exclude';
+            }
+        });
+        const hTagDefRace = harness({ adapters: [new RadarrAdapter(keyed(7878), tagDefRace.impl)] });
+        await expect(
+            apply(hTagDefRace, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+        ).rejects.toMatchObject({
+            kind: 'InvalidRequest',
+            detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), but one or more referenced tags were renamed or deleted on radarr/),
+            remedy: expect.stringContaining('Preview update_media again')
+        });
+        expect(tagDefRace.sent.filter(r => r.method === 'PUT')).toEqual([]);
+        expect(hTagDefRace.invalidate).toHaveBeenCalledTimes(1);
+
+        // Uncertain transport failure (504) on PUT /editor after POST /tag -> marks ambiguous and warns before retrying.
+        const timeoutPut = tagWritableStack({
+            editorResponse: () => jsonResponse({ message: 'gateway timeout' }, 504)
+        });
+        const hTimeoutPut = harness({ adapters: [new RadarrAdapter(keyed(7878), timeoutPut.impl)] });
+        await expect(
+            apply(hTimeoutPut, { service: 'radarr', id: '15', tags: ['4k', 'prefer-4k'], create_missing_tags: true })
+        ).rejects.toMatchObject({
+            ambiguous: true,
+            status: 504,
+            detail: expect.stringMatching(/created .*prefer-4k.* \(id 3\), then updating radarr:15 ended with an uncertain outcome/),
+            remedy: expect.stringContaining('Check get_media_details before retrying')
+        });
+        expect(hTimeoutPut.invalidate).toHaveBeenCalledTimes(1);
+
         // Numeric request "1" resolves tag id 1 even when another tag has label "1".
         const numStack = tagWritableStack({
             current: { ...MOVIE, tags: [] },
@@ -778,7 +810,22 @@ describe('update_media create_missing_tags', () => {
         const okRes = await apply(hLidarrOk, { service: 'lidarr', id: '21', tags: ['flac-only'], create_missing_tags: true });
         expect(okRes.structuredContent.applied).toBe(true);
 
-        // Lidarr editor returns empty list (or unreadable 202) and GET fallback fails -> accepted-update readback error.
+        // Lidarr editor returns unreadable 202 and GET fallback fails -> accepted-update readback error.
+        const lidarrUnreadableFail = tagWritableStack({
+            resource: 'artist',
+            editorResponse: () => new Response('accepted', { status: 202 }),
+            failReadbackAfterPut: true
+        });
+        const hLidarrUnreadableFail = harness({ adapters: [new LidarrAdapter(keyed(8686), lidarrUnreadableFail.impl)] });
+        await expect(
+            apply(hLidarrUnreadableFail, { service: 'lidarr', id: '21', monitored: false })
+        ).rejects.toMatchObject({
+            detail: expect.stringMatching(/lidarr accepted the update to artist #21, but reading it back failed/),
+            remedy: expect.stringContaining('Check get_media_details before retrying')
+        });
+        expect(hLidarrUnreadableFail.invalidate).toHaveBeenCalledTimes(1);
+
+        // Lidarr editor returns empty list and GET fallback fails -> accepted-update readback error.
         const lidarrFallbackFail = tagWritableStack({
             resource: 'artist',
             editorResponse: () => jsonResponse([], 202),

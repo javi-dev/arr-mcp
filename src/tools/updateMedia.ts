@@ -4,7 +4,7 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import type { NextStep } from '../core/nextStep.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
+import { assertNoPendingArrCommand, isAmbiguousTransportError } from '../services/arrCommandGuard.ts';
 import { assertValidTagLabel, createArrTagsInOrder } from '../services/arrTags.ts';
 import { ArrUpdateReadbackError } from '../services/arrUpdate.ts';
 import {
@@ -619,6 +619,8 @@ export function registerUpdateMedia(
                 monitorNewItems?: ArtistMonitorNewItems;
                 tagIds?: number[];
                 currentTagIds?: number[];
+                currentTagLabels?: Array<[number, string | null]>;
+                resolvedTagLabels?: Array<[number, string]>;
                 createTags?: string[];
                 metadataProfileId?: number;
             };
@@ -637,6 +639,59 @@ export function registerUpdateMedia(
                 }
             }
 
+            // After creating tags, re-verify both the item's tag set and all
+            // bound tag definitions (existing and newly created) so concurrent
+            // external edits during `POST /tag` are not overwritten or bound to
+            // a renamed/deleted tag id.
+            if (createdTags.length > 0 && a.currentTagIds !== undefined) {
+                const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
+                let fresh;
+                let freshKnownTags: Tag[];
+                try {
+                    [fresh, freshKnownTags] = await Promise.all([adapter.readForUpdate(id), adapter.listTags()]);
+                } catch (err) {
+                    context.library.invalidate();
+                    const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
+                    const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
+                    throw new ServiceError(kind, adapter.id, `created ${done}, then failed re-verifying ${adapter.id}:${id} before updating: ${detail}`, {
+                        remedy: 'The newly created tags remain on the service; the item itself was not updated. Preview update_media again.',
+                        ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                        cause: err
+                    });
+                }
+
+                const freshTagIds = [...new Set(fresh.tagIds)].sort((x, y) => x - y);
+                const itemTagsChanged =
+                    freshTagIds.length !== a.currentTagIds.length ||
+                    freshTagIds.some((tagId, idx) => tagId !== a.currentTagIds![idx]);
+
+                const liveLabelById = new Map(freshKnownTags.map(t => [t.id, t.label]));
+                const currentDefsChanged = (a.currentTagLabels ?? []).some(
+                    ([tagId, label]) => (liveLabelById.get(tagId) ?? null) !== label
+                );
+                const expectedTargetLabels: Array<[number, string]> = [
+                    ...(a.resolvedTagLabels ?? []),
+                    ...createdTags.map((t): [number, string] => [t.id, t.label])
+                ];
+                const tagDefsChanged =
+                    currentDefsChanged ||
+                    expectedTargetLabels.some(([tagId, label]) => liveLabelById.get(tagId) !== label);
+
+                if (itemTagsChanged || tagDefsChanged) {
+                    context.library.invalidate();
+                    throw new ServiceError(
+                        'InvalidRequest',
+                        adapter.id,
+                        itemTagsChanged
+                            ? `created ${done}, but ${adapter.id}:${id}'s tags changed before the update could be applied`
+                            : `created ${done}, but one or more referenced tags were renamed or deleted on ${adapter.id} before the update could be applied`,
+                        {
+                            remedy: 'The newly created tags remain on the service. Preview update_media again to avoid overwriting concurrent tag changes.'
+                        }
+                    );
+                }
+            }
+
             const finalTagIds =
                 a.tagIds === undefined && createdTags.length === 0
                     ? undefined
@@ -647,28 +702,6 @@ export function registerUpdateMedia(
             // guaranteed the one that was previewed.
             let state;
             try {
-                // After creating tags, re-verify the item's tag set before
-                // writing so a concurrent external tag edit during `POST /tag`
-                // is not silently overwritten by `applyTags: "replace"`.
-                if (createdTags.length > 0 && a.currentTagIds !== undefined) {
-                    const fresh = await adapter.readForUpdate(id);
-                    const freshTagIds = [...new Set(fresh.tagIds)].sort((x, y) => x - y);
-                    if (
-                        freshTagIds.length !== a.currentTagIds.length ||
-                        freshTagIds.some((tagId, idx) => tagId !== a.currentTagIds![idx])
-                    ) {
-                        context.library.invalidate();
-                        const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
-                        throw new ServiceError(
-                            'InvalidRequest',
-                            adapter.id,
-                            `created ${done}, but ${adapter.id}:${id}'s tags changed before the update could be applied`,
-                            {
-                                remedy: 'The newly created tags remain on the service. Preview update_media again to avoid overwriting concurrent tag changes.'
-                            }
-                        );
-                    }
-                }
                 state = await adapter.updateMedia(id, {
                     ...(a.qualityProfileId === undefined ? {} : { qualityProfileId: a.qualityProfileId }),
                     ...(a.rootFolderPath === undefined ? {} : { rootFolderPath: a.rootFolderPath }),
@@ -681,9 +714,6 @@ export function registerUpdateMedia(
                     moveFiles: a.moveFiles ?? false
                 });
             } catch (err) {
-                if (err instanceof ServiceError && err.kind === 'InvalidRequest' && err.detail.includes('tags changed before the update')) {
-                    throw err;
-                }
                 if (err instanceof ArrUpdateReadbackError) {
                     context.library.invalidate();
                     if (createdTags.length === 0) throw err;
@@ -704,13 +734,19 @@ export function registerUpdateMedia(
                 const done = createdTags.map(t => `${t.display} (id ${t.id})`).join(', ');
                 const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
                 const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
+                const uncertain = isAmbiguousTransportError(err);
                 throw new ServiceError(
                     kind,
                     adapter.id,
-                    `created ${done}, then failed updating ${adapter.id}:${id}: ${detail}`,
+                    uncertain
+                        ? `created ${done}, then updating ${adapter.id}:${id} ended with an uncertain outcome: ${detail}`
+                        : `created ${done}, then failed updating ${adapter.id}:${id}: ${detail}`,
                     {
-                        remedy: 'The newly created tags remain on the service. Re-run update_media to apply the item update.',
+                        remedy: uncertain
+                            ? 'The newly created tags remain on the service, and the item update (or a requested file move) may already have been applied. Check get_media_details before retrying.'
+                            : 'The newly created tags remain on the service. Re-run update_media to apply the item update.',
                         ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                        ...(uncertain ? { ambiguous: true } : {}),
                         cause: err
                     }
                 );

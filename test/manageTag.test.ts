@@ -377,6 +377,17 @@ describe('manage_tag rename', () => {
 
         const noop = await h.call({ service: 'lidarr', action: 'rename', id: 8, new_label: 'music-new' });
         expect(noop.structuredContent.noop).toBe(true);
+
+        // Legacy Lidarr label outside ^[a-z0-9-]+$ gets a qualified reversibility note instead of promising rename-back.
+        const legacyMock = mockArr({
+            apiRoot: '/api/v1',
+            details: [{ id: 9, label: 'chamber music', artistIds: [] }]
+        });
+        const hLegacy = harness({ adapters: [new LidarrAdapter(keyed(8686), legacyMock.impl)] });
+        const legacyPreview = await hLegacy.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' });
+        const legacyEffects = legacyPreview.structuredContent.effects.join(' ');
+        expect(legacyEffects).toContain('manage_tag cannot rename it back');
+        expect(legacyEffects).not.toContain('Reversible by renaming');
     });
 
     it('rejects a stale confirm token on rename when usage changes and surfaces upstream PUT failures', async () => {

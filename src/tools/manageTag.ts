@@ -3,7 +3,7 @@ import * as z from 'zod/v4';
 import { ServiceError } from '../core/errors.ts';
 import { fenceText } from '../core/fence.ts';
 import { shownValue } from '../core/pastedUrl.ts';
-import { assertValidTagLabel, createArrTagsInOrder, formatTagUsage } from '../services/arrTags.ts';
+import { assertValidTagLabel, createArrTagsInOrder, formatTagUsage, isValidTagLabel } from '../services/arrTags.ts';
 import {
     hasTagManagement,
     type ServiceAdapter,
@@ -275,13 +275,17 @@ async function planRename(
             ? 'Reported by /tag/detail as referenced by no items or rules.'
             : `Reported by /tag/detail as referenced by ${formatTagUsage(existing.usage)} (${existing.usage.total} total). All existing references stay attached to tag #${existing.id} under the new label.`;
 
+    const reversibilityLine = isValidTagLabel(existing.label)
+        ? `Reversible by renaming tag #${existing.id} back to ${existing.display}.`
+        : `Note: the current label ${existing.display} does not match ^[a-z0-9-]+$, so manage_tag cannot rename it back; restoring the original label later requires the service UI.`;
+
     return {
         target,
         summary: `Rename tag ${existing.display} (id ${existing.id}) to "${args.new_label}" on ${adapter.id}.`,
         effects: [
             `Renames tag #${existing.id} from ${existing.display} to "${args.new_label}" on ${adapter.id}.`,
             usageLine,
-            `Reversible by renaming tag #${existing.id} back to ${existing.display}.`
+            reversibilityLine
         ],
         args: {
             action: 'rename',
