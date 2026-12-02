@@ -573,6 +573,11 @@ function qualityScoreBounds(q: ClassifiedQuality, scored: readonly AnalyzedScore
                 pureScore += cf.score;
                 minScore += cf.score;
                 maxScore += cf.score;
+            } else if (matchesStructuredTarget(cf.target, q, 'possible')) {
+                // Missing quality metadata (such as resolution=0 on Raw-HD/DVD) cannot prove a miss;
+                // include the possible match in the adverse bound so `certain` never overclaims.
+                if (cf.score < 0) minScore += cf.score;
+                else if (cf.score > 0) maxScore += cf.score;
             }
             continue;
         }
@@ -705,7 +710,7 @@ export function downgradeRiskFindings(
                   low: ClassifiedQuality;
                   diff: PairDifferential;
                   canReplace: boolean;
-                  guaranteedHighBelowCutoff: boolean;
+                  deterministicDowngrade: boolean;
                   severity: number;
               }
             | undefined;
@@ -738,8 +743,20 @@ export function downgradeRiskFindings(
                 if (!hasDirectDriver && !(substantial && canReplace)) continue;
                 if (hasDirectDriver && upgradesEnabled && !canReplace && diff.pureDelta <= 0) continue;
 
+                const hasPureExactDriver = diff.drivers.some(d => d.exact && d.pure);
+                // Worst-case bounds ensure conditional CFs or missing quality metadata cannot reverse a `certain` claim.
+                const guaranteedDelta = diff.lowBounds.minScore - diff.highBounds.maxScore;
+                const lowGuaranteedReachable = diff.lowBounds.minScore >= profile.minFormatScore;
+                const deterministicDowngrade = upgradesEnabled
+                    ? canReplace &&
+                      guaranteedHighBelowCutoff &&
+                      guaranteedDelta >= minUpgrade &&
+                      lowGuaranteedReachable &&
+                      hasPureExactDriver
+                    : guaranteedDelta >= 1 && lowGuaranteedReachable && hasPureExactDriver;
+
                 const severity =
-                    (diff.pureDelta >= minUpgrade ? 1000 : hasDirectDriver ? 500 : 100) +
+                    (deterministicDowngrade ? 2000 : diff.pureDelta >= minUpgrade ? 1000 : hasDirectDriver ? 500 : 100) +
                     ((a.classified.resolution ?? 0) - (b.classified.resolution ?? 0)) +
                     ((SOURCE_RANK[a.classified.source] ?? 0) - (SOURCE_RANK[b.classified.source] ?? 0));
 
@@ -749,7 +766,7 @@ export function downgradeRiskFindings(
                         low: b.classified,
                         diff,
                         canReplace,
-                        guaranteedHighBelowCutoff,
+                        deterministicDowngrade,
                         severity
                     };
                 }
@@ -766,18 +783,7 @@ export function downgradeRiskFindings(
         const lowLabel = bestMatch.low.name ?? bestMatch.low.sourceLabel;
         flaggedQualities.add(highLabel.toLowerCase());
 
-        const hasPureExactDriver = bestMatch.diff.drivers.some(d => d.exact && d.pure);
-        // Worst-case bounds ensure conditional CFs cannot reverse a `certain` claim.
-        const guaranteedDelta = bestMatch.diff.lowBounds.minScore - bestMatch.diff.highBounds.maxScore;
-        const lowGuaranteedReachable = bestMatch.diff.lowBounds.minScore >= profile.minFormatScore;
-        const deterministicDowngrade = upgradesEnabled
-            ? bestMatch.canReplace &&
-              bestMatch.guaranteedHighBelowCutoff &&
-              guaranteedDelta >= minUpgrade &&
-              lowGuaranteedReachable &&
-              hasPureExactDriver
-            : guaranteedDelta >= 1 && lowGuaranteedReachable && hasPureExactDriver;
-        const confidence: Confidence = deterministicDowngrade ? 'certain' : 'likely';
+        const confidence: Confidence = bestMatch.deterministicDowngrade ? 'certain' : 'likely';
 
         const driverText =
             bestMatch.diff.drivers.length > 0
@@ -946,9 +952,12 @@ export function pairUpgradeDowngrades(
         timeline.sort(oldestFirst);
         const usedDeletionIds = new Set<string>();
         const matchedPairs = new Map<number, HistoryEntry>();
+        const ambiguousImportIndices = new Set<number>();
 
-        // Pass 1: resolve all normal-order pairs (nearest preceding Upgrade deletion) first so
+        // Pass 1: resolve normal-order pairs (nearest preceding Upgrade deletion) first so
         // forward timestamp-skew recovery cannot steal a deletion that belongs to the next import.
+        // Also avoid claiming a deletion that sits strictly closer (within 5s) after an earlier
+        // unmatched import, reserving it for that import's skew recovery in Pass 2.
         for (let idx = 0; idx < timeline.length; idx += 1) {
             const imp = timeline[idx]!;
             if (imp.event !== 'imported' || imp.mediaId === undefined) continue;
@@ -961,9 +970,27 @@ export function pairUpgradeDowngrades(
             for (let j = idx - 1; j >= 0; j -= 1) {
                 const ev = timeline[j]!;
                 if (ev.event === 'imported' || !isUpgradeDeletion(ev) || usedDeletionIds.has(ev.id)) break;
-                const delta = impTime - instantOf(ev.at);
+                const evTime = instantOf(ev.at);
+                const delta = impTime - evTime;
                 if (delta > UPGRADE_PAIR_FORWARD_MS) break;
                 if (delta < 0) continue;
+
+                // If the event immediately before `ev` (ignoring earlier Upgrade deletions) is an
+                // unmatched import within 5s whose distance to `ev` is strictly smaller than `delta`,
+                // leave `ev` for Pass 2 skew pairing with that earlier import.
+                const prevIdx = j - 1;
+                if (
+                    prevIdx >= 0 &&
+                    timeline[prevIdx]!.event === 'imported' &&
+                    !matchedPairs.has(prevIdx) &&
+                    !ambiguousImportIndices.has(prevIdx)
+                ) {
+                    const prevSkew = evTime - instantOf(timeline[prevIdx]!.at);
+                    if (prevSkew >= 0 && prevSkew <= UPGRADE_PAIR_SKEW_MS && prevSkew < delta) {
+                        continue;
+                    }
+                }
+
                 if (delta < bestDelta) {
                     bestDelta = delta;
                     bestDel = ev;
@@ -973,16 +1000,19 @@ export function pairUpgradeDowngrades(
                 }
             }
 
-            if (bestDel !== undefined && !ambiguousTie) {
+            if (ambiguousTie) {
+                ambiguousImportIndices.add(idx);
+            } else if (bestDel !== undefined) {
                 usedDeletionIds.add(bestDel.id);
                 matchedPairs.set(idx, bestDel);
             }
         }
 
-        // Pass 2: recover same-transaction forward skew (up to 5s) only for still-unmatched imports
-        // and unclaimed deletions, stopping at any intervening import, non-upgrade deletion, or used deletion.
+        // Pass 2: recover same-transaction forward skew (up to 5s) only for still-unmatched,
+        // non-ambiguous imports and unclaimed deletions, stopping at any intervening import,
+        // non-upgrade deletion, or used deletion.
         for (let idx = 0; idx < timeline.length; idx += 1) {
-            if (matchedPairs.has(idx)) continue;
+            if (matchedPairs.has(idx) || ambiguousImportIndices.has(idx)) continue;
             const imp = timeline[idx]!;
             if (imp.event !== 'imported' || imp.mediaId === undefined) continue;
 
@@ -1143,7 +1173,7 @@ export function historyDowngradeFindings(
                 : rawFallbackName === undefined || rawFallbackName === ''
                   ? undefined
                   : fenceText(rawFallbackName, { service: adapterId, field: 'qualityProfile' });
-        const profileId = profile?.id ?? mediaProfile?.profileId;
+        const profileId = profile?.id;
 
         const prevQuality = pair.previous.quality ?? pair.prevClassified.name ?? pair.prevClassified.sourceLabel;
         const nextQuality = pair.replacement.quality ?? pair.nextClassified.name ?? pair.nextClassified.sourceLabel;

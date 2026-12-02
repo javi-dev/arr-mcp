@@ -282,7 +282,7 @@ export async function buildInstanceOptions(
     adapters: readonly ServiceAdapter[],
     filter: InstanceOptionsFilter,
     markDegraded: (id: string) => void,
-    onProfileSeen?: (name: string) => void
+    onProfileSeen?: (rawName: string, display: string) => void
 ): Promise<InstanceOptions[]> {
     const wantFull = filter.detail === 'full' || filter.profile !== undefined;
     const wantedProfile = filter.profile === undefined ? undefined : unfence(filter.profile).trim().toLowerCase();
@@ -298,7 +298,7 @@ export async function buildInstanceOptions(
                         adapter.listTags()
                     ]);
                     for (const p of diag.profiles) {
-                        if (p.name !== '') onProfileSeen?.(fenceText(p.name, { service: adapter.id, field: 'name' }));
+                        if (p.name !== '') onProfileSeen?.(p.name, fenceText(p.name, { service: adapter.id, field: 'name' }));
                     }
                     const formatsByName = new Map<string, ArrCustomFormat>(diag.formats.map(f => [f.name, f]));
                     const languages = new Map<number, string>(diag.languages.map((l: ArrLanguage) => [l.id, l.name]));
@@ -325,7 +325,7 @@ export async function buildInstanceOptions(
                     adapter.listTags()
                 ]);
                 for (const p of profiles) {
-                    if (p.name !== '') onProfileSeen?.(p.display);
+                    if (p.name !== '') onProfileSeen?.(p.name, p.display);
                 }
                 return [
                     {
@@ -406,7 +406,7 @@ export function registerGetInstanceOptions(server: McpServer, adapters: readonly
         },
         async ({ service, instance, detail, profile, include_conditions }) => {
             const degraded: string[] = [];
-            const seenProfiles = new Set<string>();
+            const seenProfiles = new Map<string, string>();
             const items = await buildInstanceOptions(
                 adapters,
                 {
@@ -419,14 +419,19 @@ export function registerGetInstanceOptions(server: McpServer, adapters: readonly
                 id => {
                     if (!degraded.includes(id)) degraded.push(id);
                 },
-                name => {
-                    seenProfiles.add(name);
+                (rawName, display) => {
+                    const key = rawName.toLowerCase();
+                    if (!seenProfiles.has(key)) seenProfiles.set(key, display);
                 }
             );
             const matchedAny = items.some(i => i.qualityProfiles.length > 0);
+            const availableList = [...seenProfiles.entries()]
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([, display]) => display)
+                .join(', ');
             const note =
                 profile !== undefined && !matchedAny && seenProfiles.size > 0
-                    ? `No instance checked has a quality profile matching "${shownValue(profile)}". Available: ${[...seenProfiles].sort().join(', ')}.`
+                    ? `No instance checked has a quality profile matching "${shownValue(profile)}". Available: ${availableList}.`
                     : undefined;
             const summary =
                 `${items.length} instance(s)${degraded.length === 0 ? '' : `; unavailable: ${degraded.join(', ')}`}.` +

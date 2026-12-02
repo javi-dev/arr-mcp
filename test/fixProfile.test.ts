@@ -273,6 +273,24 @@ describe('fix_profile', () => {
         });
         expect(preview.applied).toBe(false);
         expect(preview.summary).toContain(`from ${POSITIVE_TOTAL + 10} to ${HEADROOM}`);
+
+        // Missing fenced profile preserves its fence in the error message (never echoes unfenced text).
+        const fencedMiss = '<<untrusted:sonarr.qualityProfile>>Evil \\u003eTag\\u003c<</>>';
+        await expect(call({ service: 'radarr', profile: fencedMiss, finding: 'unreachable_floor' })).rejects.toThrow(
+            fencedMiss
+        );
+
+        // Exact raw/fenced whitespace name beats trimmed sibling when both exist.
+        const padded: Profile = { ...withFloor(POSITIVE_TOTAL + 5), id: 99, name: ' Profile A ' };
+        const trimmedSibling: Profile = { ...withFloor(POSITIVE_TOTAL + 1), id: 100, name: 'Profile A' };
+        const servedBoth = serving(padded, { others: [trimmedSibling] });
+        const { call: callBoth } = harness(servedBoth);
+        const { structuredContent: paddedPreview } = await callBoth({
+            service: 'radarr',
+            profile: '<<untrusted:radarr.qualityProfile>> Profile A <</>>',
+            finding: 'unreachable_floor'
+        });
+        expect(paddedPreview.summary).toContain(`from ${POSITIVE_TOTAL + 5} to ${HEADROOM}`);
     });
 
     /**

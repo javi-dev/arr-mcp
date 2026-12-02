@@ -265,8 +265,13 @@ export async function buildGetProfileIssues(
             // Built per instance, never shared: Radarr and Sonarr do not agree
             // on language ids.
             const languages: LanguageNames = new Map(data.languages.map(l => [l.id, l.name]));
-            // A name typed with other casing must not read as a clean profile.
-            const profiles = wanted === undefined ? data.profiles : data.profiles.filter(p => p.name.toLowerCase() === wanted);
+            // A name typed with other casing must not read as a clean profile; numeric ids also match.
+            const profiles =
+                wanted === undefined
+                    ? data.profiles
+                    : data.profiles.filter(
+                          p => p.name.toLowerCase() === wanted || (p.id !== undefined && String(p.id) === wanted)
+                      );
             for (const p of data.profiles) {
                 if (p.name === '') continue;
                 const key = p.name.toLowerCase();
@@ -312,15 +317,24 @@ export async function buildGetProfileIssues(
                     ]);
                     const importedItems = Array.isArray(importedRead) ? importedRead : importedRead.items;
                     const deletedItems = Array.isArray(deletedRead) ? deletedRead : deletedRead.items;
-                    const windowFloor =
-                        (importedItems.length >= HISTORY_SCAN_LIMIT || deletedItems.length >= HISTORY_SCAN_LIMIT) &&
-                        importedItems.length > 0 &&
-                        deletedItems.length > 0
-                            ? Math.max(
-                                  Math.min(...importedItems.map(e => instantOf(e.at))),
-                                  Math.min(...deletedItems.map(e => instantOf(e.at)))
-                              )
+                    const importedTruncated = Array.isArray(importedRead)
+                        ? importedItems.length >= HISTORY_SCAN_LIMIT
+                        : importedRead.atMost === true || importedItems.length < importedRead.total;
+                    const deletedTruncated = Array.isArray(deletedRead)
+                        ? deletedItems.length >= HISTORY_SCAN_LIMIT
+                        : deletedRead.atMost === true || deletedItems.length < deletedRead.total;
+                    const importedFloor =
+                        importedTruncated && importedItems.length > 0
+                            ? Math.min(...importedItems.map(e => instantOf(e.at)))
                             : undefined;
+                    const deletedFloor =
+                        deletedTruncated && deletedItems.length > 0
+                            ? Math.min(...deletedItems.map(e => instantOf(e.at)))
+                            : undefined;
+                    const windowFloor =
+                        importedFloor !== undefined && deletedFloor !== undefined
+                            ? Math.max(importedFloor, deletedFloor)
+                            : (importedFloor ?? deletedFloor);
                     const seenEvents = new Set<string>();
                     const entries = [...importedItems, ...deletedItems].filter(e => {
                         if (windowFloor !== undefined && instantOf(e.at) < windowFloor) return false;
@@ -359,7 +373,13 @@ export async function buildGetProfileIssues(
                             adapter.id
                         );
                         for (const dg of downgrades) {
-                            if (wanted !== undefined && dg.rawProfile?.toLowerCase() !== wanted) continue;
+                            if (
+                                wanted !== undefined &&
+                                dg.rawProfile?.toLowerCase() !== wanted &&
+                                (dg.profileId === undefined || String(dg.profileId) !== wanted)
+                            ) {
+                                continue;
+                            }
                             items.push({
                                 service,
                                 ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
@@ -386,7 +406,7 @@ export async function buildGetProfileIssues(
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([, fenced]) => fenced)
             .join(', ');
-        notes.push(`No instance checked has a quality profile named "${shownValue(unfence(opts.profile).trim())}", so this empty result says nothing about it. The profiles are: ${listed}.`);
+        notes.push(`No instance checked has a quality profile named "${shownValue(opts.profile.trim())}", so this empty result says nothing about it. The profiles are: ${listed}.`);
     }
 
     if (profilarr === undefined) {

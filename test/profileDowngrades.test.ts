@@ -1124,4 +1124,134 @@ describe('Issue #15: recent history scan (cf_score_downgrade) in get_profile_iss
         expect(dgs[0]?.downgrade?.replacement.title).toContain('M200.ImportB.WEBRip.HDR');
         expect(dgs[0]?.profileId).toBe(1);
     });
+
+    it('handles missing quality resolution in pure bounds, ambiguous ties, dual skew sequences, truncated history overlap, and fenced miss echo', async () => {
+        // 1. Radarr Raw-HD with missing resolution (0 -> undefined) + pure TV (+50) and pure 1080p (-60):
+        // possible match on 1080p widens minScore to -10, preventing a false `certain` finding.
+        const tvBoostCf: ArrCustomFormat = {
+            name: 'Prefer TV',
+            specifications: [
+                { implementation: 'SourceSpecification', negate: false, required: true, fields: [{ name: 'value', value: 6 }] }
+            ]
+        };
+        const res1080PenCf: ArrCustomFormat = {
+            name: 'Penalize 1080p',
+            specifications: [
+                { implementation: 'ResolutionSpecification', negate: false, required: true, fields: [{ name: 'value', value: 1080 }] }
+            ]
+        };
+        const rawHdProfile: ArrQualityProfile = {
+            id: 40,
+            name: 'RawHD Unknown Res',
+            upgradeAllowed: true,
+            cutoff: 1001,
+            minFormatScore: 0,
+            cutoffFormatScore: 100,
+            items: [
+                group(1001, 'Mixed', [
+                    qItem(10, 'Raw-HD', 'tv', 0, 'rawhd'),
+                    qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                ])
+            ],
+            formatItems: [
+                { name: 'Prefer TV', score: 50 },
+                { name: 'Penalize 1080p', score: -60 }
+            ]
+        };
+        const rawHdFindings = downgradeRiskFindings(rawHdProfile, [tvBoostCf, res1080PenCf], 'radarr');
+        expect(rawHdFindings).toHaveLength(1);
+        expect(rawHdFindings[0]?.confidence).toBe('likely');
+
+        // 2. Ambiguous preceding tie must NOT be overridden by a later forward-skew deletion;
+        // dual skewed sequence (imp1, del1+1s, imp2+2m, del2+2m1s) pairs both cleanly.
+        const skewAdapter = {
+            id: 'radarr',
+            type: 'radarr',
+            testConnection: async () => ({ ok: true, service: 'radarr', latency_ms: 1 }),
+            getVersion: async () => '6.0.0',
+            readProfileDiagnostics: async () => ({
+                profiles: [
+                    {
+                        id: 1,
+                        name: 'Grouped',
+                        upgradeAllowed: true,
+                        cutoff: 1001,
+                        minFormatScore: 0,
+                        cutoffFormatScore: 1000,
+                        items: [
+                            group(1001, 'HD', [
+                                qItem(3, 'WEBDL-1080p', 'webdl', 1080, 'none'),
+                                qItem(7, 'Bluray-1080p', 'bluray', 1080, 'none')
+                            ])
+                        ],
+                        formatItems: []
+                    }
+                ],
+                formats: [],
+                languages: []
+            }),
+            listLibrary: async () => [
+                { acquisition: { id: '301', qualityProfileId: 1 } },
+                { acquisition: { id: '302', qualityProfileId: 1 } },
+                { acquisition: { id: '303', qualityProfileId: 1 } }
+            ],
+            readHistory: async (opts: { eventType?: string }) => {
+                if (opts.eventType === 'imported') {
+                    // Exactly 100 complete imports (`total: 100`, not truncated!) must NOT drop Movie 303's preceding deletion.
+                    const padding = Array.from({ length: 96 }, (_, i) => ({
+                        id: `pad-imp-${i}`,
+                        service: 'radarr',
+                        event: 'imported' as const,
+                        at: new Date(Date.parse('2026-09-12T05:00:00Z') + i * 1000).toISOString(),
+                        title: `Pad.${i}`,
+                        mediaId: String(900 + i),
+                        quality: 'Bluray-1080p',
+                        customFormatScore: 0
+                    }));
+                    return {
+                        total: 100,
+                        items: [
+                            ...padding,
+                            // Movie 301: two tied preceding Upgrade deletions + one deletion 1s after -> ambiguous, skipped.
+                            { id: '301-imp', service: 'radarr', event: 'imported' as const, at: '2026-09-12T01:00:02Z', title: 'M301.WEBDL', mediaId: '301', quality: 'WEBDL-1080p', qualityInfo: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, customFormatScore: 200 },
+                            // Movie 302: dual skew sequence imp1(t0) -> del1(t0+1s) -> imp2(t0+2m) -> del2(t0+2m1s).
+                            { id: '302-imp1', service: 'radarr', event: 'imported' as const, at: '2026-09-12T02:00:00Z', title: 'M302.Imp1.WEBDL', mediaId: '302', quality: 'WEBDL-1080p', qualityInfo: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, customFormatScore: 100 },
+                            { id: '302-imp2', service: 'radarr', event: 'imported' as const, at: '2026-09-12T02:02:00Z', title: 'M302.Imp2.WEBDL', mediaId: '302', quality: 'WEBDL-1080p', qualityInfo: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, customFormatScore: 250 },
+                            // Movie 303: oldest import right at the end of a non-truncated 100-item stream.
+                            { id: '303-imp', service: 'radarr', event: 'imported' as const, at: '2026-09-12T00:10:02Z', title: 'M303.WEBDL', mediaId: '303', quality: 'WEBDL-1080p', qualityInfo: { id: 3, name: 'WEBDL-1080p', source: 'webdl', resolution: 1080, modifier: 'none' }, customFormatScore: 150 }
+                        ]
+                    };
+                }
+                return {
+                    total: 6,
+                    items: [
+                        // Movie 301: two tied deletions at t=0 + one forward deletion at t=3s.
+                        { id: '301-d1', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T01:00:00Z', title: 'M301.Bluray.A', mediaId: '301', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 0, reason: 'Upgrade' },
+                        { id: '301-d2', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T01:00:00Z', title: 'M301.Bluray.B', mediaId: '301', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 0, reason: 'Upgrade' },
+                        { id: '301-d3', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T01:00:03Z', title: 'M301.Bluray.After', mediaId: '301', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 0, reason: 'Upgrade' },
+                        // Movie 302: del1 at t0+1s, del2 at t0+2m1s.
+                        { id: '302-d1', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T02:00:01Z', title: 'M302.Del1.Bluray', mediaId: '302', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 0, reason: 'Upgrade' },
+                        { id: '302-d2', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T02:02:01Z', title: 'M302.Del2.Bluray', mediaId: '302', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 100, reason: 'Upgrade' },
+                        // Movie 303: preceding deletion at 00:10:00Z (2s before oldest import in non-truncated 100-import stream).
+                        { id: '303-d1', service: 'radarr', event: 'deleted' as const, at: '2026-09-12T00:10:00Z', title: 'M303.Bluray', mediaId: '303', quality: 'Bluray-1080p', qualityInfo: { id: 7, name: 'Bluray-1080p', source: 'bluray', resolution: 1080, modifier: 'none' }, customFormatScore: 0, reason: 'Upgrade' }
+                    ]
+                };
+            }
+        } as unknown as ServiceAdapter;
+
+        const out = await buildGetProfileIssues([skewAdapter], { detail: 'full', limit: 20 }, []);
+        const dgs = out.items.filter(i => i.kind === 'cf_score_downgrade');
+        // Movie 301 skipped; Movie 302 yields both skewed pairs (Del1->Imp1, Del2->Imp2); Movie 303 survives non-truncated 100-item stream!
+        expect(dgs.map(d => [d.downgrade?.previous.title, d.downgrade?.replacement.title])).toEqual([
+            ['M302.Del2.Bluray', 'M302.Imp2.WEBDL'],
+            ['M302.Del1.Bluray', 'M302.Imp1.WEBDL'],
+            ['M303.Bluray', 'M303.WEBDL']
+        ]);
+
+        // 3. Fenced profile miss preserves fence (never unfences into model-facing note).
+        const fencedMiss = '<<untrusted:sonarr.qualityProfile>>Bad \\u003eTag\\u003c<</>>';
+        const missRes = await buildGetProfileIssues([skewAdapter], { detail: 'full', limit: 20, profile: fencedMiss }, []);
+        expect(missRes.note).toContain(fencedMiss);
+        expect(missRes.note).not.toContain('Bad >Tag<');
+    });
 });
