@@ -223,6 +223,29 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 method: 'get',
                 fixture: 'test/fixtures/radarr/log.json',
                 fields: ['records.time', 'records.level', 'records.logger', 'records.message', 'records.exceptionType']
+            },
+            {
+                path: '/api/v3/tag',
+                method: 'get',
+                fixture: 'test/fixtures/radarr/tag.json',
+                fields: ['id', 'label']
+            },
+            {
+                path: '/api/v3/tag/detail',
+                method: 'get',
+                fixture: 'test/fixtures/radarr/tag-detail.json',
+                fields: [
+                    'id',
+                    'label',
+                    'movieIds',
+                    'delayProfileIds',
+                    'importListIds',
+                    'notificationIds',
+                    'releaseProfileIds',
+                    'indexerIds',
+                    'downloadClientIds',
+                    'autoTagIds'
+                ]
             }
             // No `queue` entry: the queue was empty at capture time, and an
             // empty array confirms nothing. Add it when something is downloading.
@@ -348,6 +371,29 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 method: 'get',
                 fixture: 'test/fixtures/sonarr/blocklist.json',
                 fields: ['records.id', 'records.seriesId', 'records.sourceTitle', 'records.date', 'records.indexer', 'records.message']
+            },
+            {
+                path: '/api/v3/tag',
+                method: 'get',
+                fixture: 'test/fixtures/sonarr/tag.json',
+                fields: ['id', 'label']
+            },
+            {
+                path: '/api/v3/tag/detail',
+                method: 'get',
+                fixture: 'test/fixtures/sonarr/tag-detail.json',
+                fields: [
+                    'id',
+                    'label',
+                    'seriesIds',
+                    'delayProfileIds',
+                    'importListIds',
+                    'notificationIds',
+                    'restrictionIds',
+                    'indexerIds',
+                    'downloadClientIds',
+                    'autoTagIds'
+                ]
             }
         ]
     },
@@ -652,6 +698,29 @@ const CONTRACTS: Record<string, ServiceContract> = {
                 method: 'get',
                 fixture: 'test/fixtures/lidarr/config-metadataprovider.json',
                 fields: ['scrubAudioTags', 'writeAudioTags']
+            },
+            {
+                path: '/api/v1/tag',
+                method: 'get',
+                fixture: 'test/fixtures/lidarr/tag.json',
+                fields: ['id', 'label']
+            },
+            {
+                path: '/api/v1/tag/detail',
+                method: 'get',
+                fixture: 'test/fixtures/lidarr/tag-detail.json',
+                fields: [
+                    'id',
+                    'label',
+                    'artistIds',
+                    'delayProfileIds',
+                    'importListIds',
+                    'notificationIds',
+                    'restrictionIds',
+                    'indexerIds',
+                    'downloadClientIds',
+                    'autoTagIds'
+                ]
             }
         ]
     },

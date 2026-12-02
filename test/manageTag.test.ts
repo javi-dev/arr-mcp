@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { instancesOf } from './helpers/instances.ts';
 import { describe, expect, it, vi } from 'vitest';
 import type * as z from 'zod/v4';
@@ -710,4 +712,37 @@ describe('adapter tag cache invalidation', () => {
         await adapter.listLibrary();
         expect(tagReads).toBe(4);
     });
+});
+
+describe('recorded tag and tag-detail fixtures', () => {
+    const readFixture = (service: 'radarr' | 'sonarr' | 'lidarr', name: 'tag' | 'tag-detail'): unknown =>
+        JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', service, `${name}.json`), 'utf8'));
+
+    it.each([
+        ['radarr', '/api/v3', 'movies', (impl: typeof fetch) => new RadarrAdapter(keyed(7878), impl)],
+        ['sonarr', '/api/v3', 'series', (impl: typeof fetch) => new SonarrAdapter(keyed(8989), impl)],
+        ['lidarr', '/api/v1', 'artists', (impl: typeof fetch) => new LidarrAdapter(keyed(8686), impl)]
+    ] as const)(
+        'parses recorded %s tag.json and tag-detail.json fixtures and refuses deleting referenced tags',
+        async (service, apiRoot, mediaBucket, makeAdapter) => {
+            const rawTags = readFixture(service, 'tag') as TagRow[];
+            const rawDetails = readFixture(service, 'tag-detail') as TagDetailRow[];
+            const m = mockArr({ apiRoot, tags: rawTags, details: rawDetails });
+            const adapter = makeAdapter(m.impl);
+
+            const tags = await adapter.listTags();
+            expect(tags).toHaveLength(rawTags.length);
+            expect(tags.map(t => [t.id, t.label])).toEqual(rawTags.map(t => [t.id, t.label]));
+
+            const details = await adapter.listTagDetails();
+            expect(details).toHaveLength(rawDetails.length);
+            expect(details.every(d => d.usage[mediaBucket] > 0 && d.usage.total >= d.usage[mediaBucket])).toBe(true);
+            expect(details.every(d => d.display === fenceText(d.label, { service, field: 'label' }))).toBe(true);
+
+            const h = harness({ adapters: [adapter] });
+            const first = details[0]!;
+            await expect(h.call({ service, action: 'delete', id: first.id })).rejects.toThrow(/still referenced/);
+            expect(m.sent.filter(r => r.method === 'DELETE')).toEqual([]);
+        }
+    );
 });

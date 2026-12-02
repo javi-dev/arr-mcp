@@ -3841,11 +3841,11 @@ handshake:
   omitted from `/tag/detail` or concurrent assignments) into a remedy. For an
   unused tag, it previews and calls `DELETE /tag/{id}` on confirm.
 
-**Unverified live** (Radarr): `POST /api/v3/tag`, `PUT /api/v3/tag/{id}`, `DELETE /api/v3/tag/{id}` and `GET /api/v3/tag/detail`; built from the OpenAPI spec and tested against mocks.
+**Unverified live** (Radarr): `POST /api/v3/tag`, `PUT /api/v3/tag/{id}` and `DELETE /api/v3/tag/{id}`; built from the OpenAPI spec and tested against mocks (`GET /api/v3/tag` and `GET /api/v3/tag/detail` are covered by recorded fixtures).
 
-**Unverified live** (Sonarr): `POST /api/v3/tag`, `PUT /api/v3/tag/{id}`, `DELETE /api/v3/tag/{id}` and `GET /api/v3/tag/detail`; built from the OpenAPI spec and tested against mocks.
+**Unverified live** (Sonarr): `POST /api/v3/tag`, `PUT /api/v3/tag/{id}` and `DELETE /api/v3/tag/{id}`; built from the OpenAPI spec and tested against mocks (`GET /api/v3/tag` and `GET /api/v3/tag/detail` are covered by recorded fixtures).
 
-**Unverified live** (Lidarr): `POST /api/v1/tag`, `PUT /api/v1/tag/{id}`, `DELETE /api/v1/tag/{id}` and `GET /api/v1/tag/detail`; built from the OpenAPI spec and tested against mocks.
+**Unverified live** (Lidarr): `POST /api/v1/tag`, `PUT /api/v1/tag/{id}` and `DELETE /api/v1/tag/{id}`; built from the OpenAPI spec and tested against mocks (`GET /api/v1/tag` and `GET /api/v1/tag/detail` are covered by recorded fixtures).
 
 ## `update_book`
 
