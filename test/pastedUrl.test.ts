@@ -13,6 +13,7 @@ describe('shownValue', () => {
         `<https://tracker.example/${PASSKEY}/announce>`,
         `udp://tracker.example:80/${PASSKEY}`,
         `magnet:?xt=urn:btih:abc&tr=${PASSKEY}`,
+        `magnet://example.test/?token=${PASSKEY}`,
         // #17: WHATWG special-scheme spellings without ://
         `https:/host/${PASSKEY}`,
         `https:\\\\host\\${PASSKEY}`,
@@ -29,7 +30,7 @@ describe('shownValue', () => {
         `http:0xc0.0.2.1/${PASSKEY}`,
         `http:192.0.2.1./${PASSKEY}`,
         `https:3221225985/announce?passkey=${PASSKEY}`,
-        `https:1.2.3/announce?passkey=${PASSKEY}`,
+        `https:192.0.513/announce?passkey=${PASSKEY}`,
         // #18: tabs and line breaks dropped by URL parsers
         `https\t://tracker.example/${PASSKEY}`,
         `ht\ttps://tracker.example/${PASSKEY}`,
@@ -354,6 +355,7 @@ describe('scrubUrls', () => {
         ['https://example.test/announce/\u00a0\nexample-key', 'https://example.test/...'],
         ['Fetch failed for "https://example.test/\u00a0\texample-key" while processing', 'Fetch failed for "https://example.test/..." while processing'],
         ['Fetch failed for "https://example.test/\u00a0example-key" while processing', 'Fetch failed for "https://example.test/..." while processing'],
+        [`magnet://example.test/?token=${PASSKEY}`, 'magnet://example.test/...'],
         ['https://tracker.example/d41d8cd\n98f00b2\n04e9800.torrent', 'https://tracker.example/...'],
         ['https://tracker.example/d41d8cd\t98f00b2\t04e9800-dl', 'https://tracker.example/...'],
         ['https://d41d8cd\t98f00b2\t04e9800.tracker.example', 'https://***.tracker.example/...'],

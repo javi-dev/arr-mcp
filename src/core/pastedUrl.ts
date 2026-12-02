@@ -1679,16 +1679,18 @@ function scanText(text: string, opts: { keepTrailing: boolean; detectOnly: boole
                 kind = 'magnet';
                 bodyStart = mq + 1;
             }
-        } else if (afterFirstSlash !== -1) {
+        }
+        if (kind === null && afterFirstSlash !== -1) {
             kind = 'standard';
             bodyStart = afterFirstSlash + 1;
         } else if (
+            kind === null &&
             SPECIAL_SCHEMES.has(scheme) &&
             (text[sepStart] === '/' || text[sepStart] === '\\' || isUnicodeSlashAt(text, sepStart))
         ) {
             kind = 'loose-slash';
             bodyStart = sepStart + 1;
-        } else if (SPECIAL_SCHEMES.has(scheme) && !isHardUrlEnd(text[sepStart]!)) {
+        } else if (kind === null && SPECIAL_SCHEMES.has(scheme) && !isHardUrlEnd(text[sepStart]!)) {
             if (!isKeptWs(text[sepStart]!)) {
                 kind = 'loose-bare';
                 bodyStart = sepStart;
