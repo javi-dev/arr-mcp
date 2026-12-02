@@ -1,4 +1,5 @@
 import { ServiceError } from '../core/errors.ts';
+import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
 import type { ArtistMonitorCapable, ArtistMonitorNewItems, ArtistMonitorPolicy, ServiceAdapter } from '../services/types.ts';
 import { instancesOfType } from './resolveInstance.ts';
 import type { WritePlan } from './write.ts';
@@ -110,6 +111,11 @@ export async function planArtistPolicy(
             (monitored === undefined || p.monitored === monitored) &&
             (monitor_new_items === undefined || p.monitorNewItems === monitor_new_items)
     );
+    if (already.length < targets.length) {
+        for (const p of targets) {
+            await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: p.artistId });
+        }
+    }
 
     const scope = artists === undefined ? `all ${targets.length} artists` : `${targets.length} artist(s)`;
     const effects: string[] = [];

@@ -27,6 +27,8 @@ export interface ServiceAdapter {
     readonly type: ServiceId;
     /** The instance name, absent when there is only one. */
     readonly instance?: string | undefined;
+    /** Normalized backend endpoint (`origin + basePath`), shared by instances pointing at the same server and across config reloads. */
+    readonly backendKey?: string;
     testConnection(): Promise<ConnectionDiagnosis>;
     getVersion(): Promise<string>;
     /** Drop any cached whole-library read. Internal cache plumbing rather than
@@ -2054,7 +2056,7 @@ export const hasMonitoring = (a: ServiceAdapter): a is ServiceAdapter & Monitori
  * refuses an album on purpose, so an album needs a narrower read that returns
  * the two facts `set_monitoring` actually consumes and nothing else.
  */
-export type MonitorState = { label: string; monitored: boolean };
+export type MonitorState = { label: string; monitored: boolean; artistId?: number };
 
 export interface MonitorStateCapable {
     getMonitorState(id: string): Promise<MonitorState>;

@@ -130,6 +130,8 @@ export class ServiceHttp {
      * own prefix, and none of them should start reading this one.
      */
     readonly apiRoot: string;
+    /** Normalized `origin + basePath` (no trailing slash or credentials), shared by adapters pointing at the same server. */
+    readonly endpointKey: string;
 
     #consecutiveFailures = 0;
     #openedAt: number | undefined;
@@ -152,7 +154,9 @@ export class ServiceHttp {
     ) {
         this.#id = id;
         this.#baseUrl = config.url;
-        this.#basePath = new URL(config.url).pathname.replace(/\/+$/, '');
+        const parsed = new URL(config.url);
+        this.#basePath = parsed.pathname.replace(/\/+$/, '');
+        this.endpointKey = `${parsed.origin}${this.#basePath}`;
         this.#timeoutMs = config.timeout_ms;
         this.#auth = auth;
         this.#fetch = fetchImpl;

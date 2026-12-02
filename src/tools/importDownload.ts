@@ -3,7 +3,7 @@ import * as z from 'zod/v4';
 import { type ServiceId, serviceOf } from '../config/schema.ts';
 import { ServiceError } from '../core/errors.ts';
 import type { NextStep } from '../core/nextStep.ts';
-import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
+import { assertNoPendingArrCommand, assertNoPendingArrCommandsForBackend } from '../services/arrCommandGuard.ts';
 import {
     hasBookLibraryScan,
     hasEpisodeRemap,
@@ -236,6 +236,13 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
                 noop: true
             };
         }
+        if (rotation) {
+            // A rotated remap changes Sonarr's server-wide naming format and
+            // requires the command queue to be clear. Check before apply so
+            // ManualImport does not half-apply while another series still has
+            // a pending RenameFiles command.
+            await assertNoPendingArrCommandsForBackend(adapter, adapter.id);
+        }
 
         return {
             target,
@@ -341,6 +348,14 @@ async function planImportAction(adapters: readonly ServiceAdapter[], args: Impor
                     .join('; ')}. Fix that in ${adapter.id}. This does not force a file the service refused.`
             }
         );
+    }
+
+    if (adapter.type === 'sonarr' || adapter.type === 'lidarr') {
+        const kind = adapter.type === 'sonarr' ? 'series' : 'artist';
+        const matchedIds = [...new Set(importable.map(c => c.matchedId).filter((m): m is number => typeof m === 'number'))];
+        for (const matchedId of matchedIds) {
+            await assertNoPendingArrCommand(adapter, { service: adapter.id, kind, itemId: String(matchedId) });
+        }
     }
 
     return {

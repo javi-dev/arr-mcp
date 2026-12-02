@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { sanitizeGuid, fencer } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import { ServiceError } from '../core/errors.ts';
+import { isAmbiguousTransportError } from './arrCommandGuard.ts';
 import { arrItemId } from './arrCommands.ts';
 import { protocolName } from './arrRecord.ts';
 import type { ReleaseCandidate, ReleaseScope } from './types.ts';
@@ -17,54 +18,79 @@ import type { ReleaseCandidate, ReleaseScope } from './types.ts';
  */
 export const RELEASE_SEARCH_TIMEOUT_MS = 120_000;
 
+type ReleaseWaiter = {
+    kind: 'shared' | 'exclusive';
+    wake: () => void;
+};
+
 type ReleaseCacheState = {
     seq: number;
     activeSearches: number;
     exclusive: boolean;
-    exclusiveWaiters: Set<() => void>;
-    searchWaiters: Set<() => void>;
-    /** Active `grab_release` confirms on this instance, mapped to the seq taken before their search started. */
+    /** Fair FIFO queue so neither shared searches nor exclusive grabs can starve each other. */
+    waiters: ReleaseWaiter[];
+    /** Active `grab_release` confirms on this backend, mapped to the seq taken before their latest search started. */
     pendingGrabs: Map<symbol, number>;
     /** `${indexerId}\0${guid}` -> (scope query -> latest completed seq that returned that release). */
     writes: Map<string, Map<string, number>>;
-    /** Scope query -> latest seq of a search that failed after starting and may still have populated the *arr cache. */
+    /** Scope query -> latest seq of a search that finished with a definitive HTTP error and may have touched the cache. */
     unknownWrites: Map<string, number>;
+    /** Scope query -> timestamp (ms) until which an ambiguously failed search (timeout/drop) may still be running on the server. */
+    ambiguousUntil: Map<string, number>;
 };
 
 /**
- * Per-instance coordination for *arr release searches and grabs (#32).
+ * Per-backend coordination for *arr release searches and grabs (#32).
  *
  * Radarr, Sonarr, Whisparr and Lidarr cache the release decision from their
  * latest `/release` search keyed by `(indexerId, guid)` and grab from that
  * cache on `POST /release`. Running slow searches outside the instance's write
  * lane lets unrelated writes and concurrent grabs proceed, while this guard
  * ensures a grab never posts against a cache entry overwritten by a concurrent
- * search for a different item.
+ * arr-mcp search for a different item or clouded by a timed-out search that
+ * may still be executing on the server.
+ *
+ * Keyed by normalized backend endpoint (`ServiceHttp.endpointKey`) so config
+ * reloads and multiple configured instances pointing at the same *arr server
+ * coordinate over one cache state.
  */
 const releaseCaches = new Map<string, ReleaseCacheState>();
 const exclusiveHolder = new AsyncLocalStorage<string>();
+const searchSignalStorage = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/** Propagates a request's cancellation signal into `acquireSharedSearch`. */
+export function runWithReleaseSearchSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    return searchSignalStorage.run(signal, fn);
+}
 
 const releaseKey = (indexerId: number, guid: string): string => `${indexerId}\0${guid}`;
 
-function getReleaseCache(service: string): ReleaseCacheState {
-    let state = releaseCaches.get(service);
+function getReleaseCache(cacheKey: string): ReleaseCacheState {
+    let state = releaseCaches.get(cacheKey);
     if (state === undefined) {
         state = {
             seq: 0,
             activeSearches: 0,
             exclusive: false,
-            exclusiveWaiters: new Set(),
-            searchWaiters: new Set(),
+            waiters: [],
             pendingGrabs: new Map(),
             writes: new Map(),
-            unknownWrites: new Map()
+            unknownWrites: new Map(),
+            ambiguousUntil: new Map()
         };
-        releaseCaches.set(service, state);
+        releaseCaches.set(cacheKey, state);
     }
     return state;
 }
 
-function cleanupReleaseCache(service: string, state: ReleaseCacheState): void {
+function pruneExpiredAmbiguous(state: ReleaseCacheState, now = Date.now()): void {
+    for (const [scope, until] of state.ambiguousUntil) {
+        if (until <= now) state.ambiguousUntil.delete(scope);
+    }
+}
+
+function cleanupReleaseCache(cacheKey: string, state: ReleaseCacheState): void {
+    pruneExpiredAmbiguous(state);
     if (state.pendingGrabs.size === 0) {
         state.writes.clear();
         state.unknownWrites.clear();
@@ -72,11 +98,11 @@ function cleanupReleaseCache(service: string, state: ReleaseCacheState): void {
     if (
         state.activeSearches === 0 &&
         !state.exclusive &&
-        state.exclusiveWaiters.size === 0 &&
-        state.searchWaiters.size === 0 &&
-        state.pendingGrabs.size === 0
+        state.waiters.length === 0 &&
+        state.pendingGrabs.size === 0 &&
+        state.ambiguousUntil.size === 0
     ) {
-        releaseCaches.delete(service);
+        releaseCaches.delete(cacheKey);
     }
 }
 
@@ -101,54 +127,100 @@ function pruneStaleWrites(state: ReleaseCacheState): void {
     }
 }
 
-function wakeReleaseCache(service: string, state: ReleaseCacheState): void {
-    if (state.exclusive) return;
-    if (state.exclusiveWaiters.size > 0) {
-        if (state.activeSearches === 0) {
-            const next = state.exclusiveWaiters.values().next().value;
-            if (next !== undefined) {
-                state.exclusiveWaiters.delete(next);
-                // Mark exclusive before resolving the waiter so no shared search can slip in ahead of it.
-                state.exclusive = true;
-                next();
-            }
-        }
-        return;
-    }
-    if (state.searchWaiters.size > 0) {
-        const waiters = [...state.searchWaiters];
-        state.searchWaiters.clear();
-        for (const wake of waiters) wake();
-    }
-    cleanupReleaseCache(service, state);
+function removeWaiter(state: ReleaseCacheState, waiter: ReleaseWaiter): void {
+    const idx = state.waiters.indexOf(waiter);
+    if (idx !== -1) state.waiters.splice(idx, 1);
 }
 
-async function acquireSharedSearch(service: string): Promise<ReleaseCacheState> {
-    const state = getReleaseCache(service);
-    if (!state.exclusive && state.exclusiveWaiters.size === 0) {
+function wakeReleaseCache(cacheKey: string, state: ReleaseCacheState): void {
+    if (state.exclusive) return;
+    while (state.waiters.length > 0) {
+        const head = state.waiters[0]!;
+        if (head.kind === 'exclusive') {
+            if (state.activeSearches > 0) return;
+            state.waiters.shift();
+            // Mark exclusive before resolving the waiter so no shared search can slip in ahead of it.
+            state.exclusive = true;
+            head.wake();
+            return;
+        }
+        state.waiters.shift();
+        state.activeSearches += 1;
+        head.wake();
+    }
+    cleanupReleaseCache(cacheKey, state);
+}
+
+async function acquireSharedSearch(cacheKey: string, service: string): Promise<ReleaseCacheState> {
+    const signal = searchSignalStorage.getStore();
+    const aborted = (): boolean => signal?.aborted === true;
+    if (aborted()) {
+        throw new Error(`the request was cancelled before searching for releases on ${service}`);
+    }
+
+    const state = getReleaseCache(cacheKey);
+    if (!state.exclusive && state.waiters.length === 0) {
         state.activeSearches += 1;
         return state;
     }
-    await new Promise<void>(resolve => {
-        const wake = (): void => {
-            state.activeSearches += 1;
-            resolve();
+
+    const deadline = performance.now() + RELEASE_SEARCH_TIMEOUT_MS;
+    const outcome = await new Promise<'acquired' | 'cancelled' | 'timeout'>(resolve => {
+        const waiter: ReleaseWaiter = {
+            kind: 'shared',
+            wake: () => settle('acquired')
         };
-        state.searchWaiters.add(wake);
+        const settle = (result: 'acquired' | 'cancelled' | 'timeout'): void => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            if (result !== 'acquired') removeWaiter(state, waiter);
+            resolve(result);
+        };
+        const onAbort = (): void => settle('cancelled');
+        const timer = setTimeout(() => settle('timeout'), RELEASE_SEARCH_TIMEOUT_MS);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        state.waiters.push(waiter);
     });
+
+    if (outcome === 'cancelled') {
+        wakeReleaseCache(cacheKey, state);
+        throw new Error(`the request was cancelled while waiting to search for releases on ${service}`);
+    }
+    if (outcome === 'timeout') {
+        wakeReleaseCache(cacheKey, state);
+        throw new ServiceError(
+            'Timeout',
+            service,
+            `release search on ${service} waited more than ${RELEASE_SEARCH_TIMEOUT_MS / 1000}s behind an active grab`,
+            { remedy: 'Wait for the active grab to finish, then try again.' }
+        );
+    }
+    if (aborted()) {
+        releaseSharedSearch(cacheKey, state);
+        throw new Error(`the request was cancelled while waiting to search for releases on ${service}`);
+    }
+    if (performance.now() >= deadline) {
+        releaseSharedSearch(cacheKey, state);
+        throw new ServiceError(
+            'Timeout',
+            service,
+            `release search on ${service} waited more than ${RELEASE_SEARCH_TIMEOUT_MS / 1000}s behind an active grab`,
+            { remedy: 'Wait for the active grab to finish, then try again.' }
+        );
+    }
     return state;
 }
 
-function releaseSharedSearch(service: string, state: ReleaseCacheState): void {
+function releaseSharedSearch(cacheKey: string, state: ReleaseCacheState): void {
     state.activeSearches -= 1;
-    wakeReleaseCache(service, state);
-    cleanupReleaseCache(service, state);
+    wakeReleaseCache(cacheKey, state);
+    cleanupReleaseCache(cacheKey, state);
 }
 
-function releaseExclusiveGrab(service: string, state: ReleaseCacheState): void {
+function releaseExclusiveGrab(cacheKey: string, state: ReleaseCacheState): void {
     state.exclusive = false;
-    wakeReleaseCache(service, state);
-    cleanupReleaseCache(service, state);
+    wakeReleaseCache(cacheKey, state);
+    cleanupReleaseCache(cacheKey, state);
 }
 
 type ArrGrabExclusiveOutcome<T> =
@@ -156,10 +228,14 @@ type ArrGrabExclusiveOutcome<T> =
     | { acquired: false; why: 'cancelled' | 'timeout' };
 
 type ArrGrabGuard = {
-    /** Waits for active searches on this instance to drain and runs `fn` while no other search can start. */
+    /** Waits for active searches on this backend to drain and runs `fn` while no other search can start. */
     withExclusive: <T>(signal: AbortSignal | undefined, fn: () => Promise<T>) => Promise<ArrGrabExclusiveOutcome<T>>;
-    /** True if any search for a different scope may have written `(indexerId, guid)` after this grab's search started. */
+    /** True if a search for a different scope ended ambiguously (timeout/drop) and may still be executing on the server. */
+    hasAmbiguousSearch: (scope: string) => boolean;
+    /** True if any search for a different scope may have written `(indexerId, guid)` after this grab's latest search started. */
     wasOverwritten: (scope: string, indexerId: number, guid: string) => boolean;
+    /** Advances this grab's baseline seq right before an exclusive re-search so older overwrites are cleared. */
+    markRefreshed: () => void;
     /** Releases tracking state for this grab; always call in `finally`. */
     finish: () => void;
 };
@@ -175,11 +251,20 @@ export function arrReleaseScopeKey(type: 'radarr' | 'sonarr' | 'whisparr' | 'lid
  * Starts release-cache overwrite tracking for one confirmed *arr `grab_release`.
  * Call before the pre-lane `findReleases` search and always call `finish()` in `finally`.
  */
-export function beginArrGrab(service: string): ArrGrabGuard {
-    const state = getReleaseCache(service);
-    const token = Symbol(`grab:${service}`);
-    const startSeq = ++state.seq;
+export function beginArrGrab(cacheKey: string): ArrGrabGuard {
+    const state = getReleaseCache(cacheKey);
+    const token = Symbol(`grab:${cacheKey}`);
+    let startSeq = ++state.seq;
     state.pendingGrabs.set(token, startSeq);
+
+    const hasAmbiguousSearch = (scope: string): boolean => {
+        const now = Date.now();
+        pruneExpiredAmbiguous(state, now);
+        for (const [otherScope, until] of state.ambiguousUntil) {
+            if (otherScope !== scope && until > now) return true;
+        }
+        return false;
+    };
 
     const wasOverwritten = (scope: string, indexerId: number, guid: string): boolean => {
         for (const [otherScope, failedSeq] of state.unknownWrites) {
@@ -194,48 +279,57 @@ export function beginArrGrab(service: string): ArrGrabGuard {
         return false;
     };
 
+    const markRefreshed = (): void => {
+        startSeq = ++state.seq;
+        state.pendingGrabs.set(token, startSeq);
+        pruneStaleWrites(state);
+    };
+
     const withExclusive = async <T>(
         signal: AbortSignal | undefined,
         fn: () => Promise<T>
     ): Promise<ArrGrabExclusiveOutcome<T>> => {
         const aborted = (): boolean => signal?.aborted === true;
         if (aborted()) return { acquired: false, why: 'cancelled' };
-        if (!state.exclusive && state.activeSearches === 0) {
+        if (!state.exclusive && state.activeSearches === 0 && state.waiters.length === 0) {
             state.exclusive = true;
         } else {
             const deadline = performance.now() + RELEASE_SEARCH_TIMEOUT_MS;
             const waitOutcome = await new Promise<'acquired' | 'cancelled' | 'timeout'>(resolve => {
+                const waiter: ReleaseWaiter = {
+                    kind: 'exclusive',
+                    wake: () => settle('acquired')
+                };
                 const settle = (outcome: 'acquired' | 'cancelled' | 'timeout'): void => {
                     clearTimeout(timer);
                     signal?.removeEventListener('abort', onAbort);
-                    state.exclusiveWaiters.delete(go);
+                    if (outcome !== 'acquired') removeWaiter(state, waiter);
                     resolve(outcome);
                 };
-                const go = (): void => settle('acquired');
                 const onAbort = (): void => settle('cancelled');
                 const timer = setTimeout(() => settle('timeout'), RELEASE_SEARCH_TIMEOUT_MS);
                 signal?.addEventListener('abort', onAbort, { once: true });
-                state.exclusiveWaiters.add(go);
+                state.waiters.push(waiter);
             });
             if (waitOutcome !== 'acquired') {
-                wakeReleaseCache(service, state);
+                wakeReleaseCache(cacheKey, state);
                 return { acquired: false, why: waitOutcome };
             }
             if (aborted()) {
-                releaseExclusiveGrab(service, state);
+                releaseExclusiveGrab(cacheKey, state);
                 return { acquired: false, why: 'cancelled' };
             }
             if (performance.now() >= deadline) {
-                releaseExclusiveGrab(service, state);
+                releaseExclusiveGrab(cacheKey, state);
                 return { acquired: false, why: 'timeout' };
             }
         }
 
         try {
-            const value = await exclusiveHolder.run(service, fn);
+            const value = await exclusiveHolder.run(cacheKey, fn);
             return { acquired: true, value };
         } finally {
-            releaseExclusiveGrab(service, state);
+            releaseExclusiveGrab(cacheKey, state);
         }
     };
 
@@ -245,10 +339,16 @@ export function beginArrGrab(service: string): ArrGrabGuard {
         finished = true;
         state.pendingGrabs.delete(token);
         pruneStaleWrites(state);
-        cleanupReleaseCache(service, state);
+        cleanupReleaseCache(cacheKey, state);
     };
 
-    return { withExclusive, wasOverwritten, finish };
+    return {
+        withExclusive,
+        hasAmbiguousSearch,
+        wasOverwritten,
+        markRefreshed,
+        finish
+    };
 }
 
 type RawLanguage = { id?: number; name?: string };
@@ -337,8 +437,9 @@ export async function findLidarrReleases(
 }
 
 async function readReleases(http: ServiceHttp, service: string, query: string): Promise<ReleaseCandidate[]> {
-    const ownsExclusive = exclusiveHolder.getStore() === service;
-    const state = ownsExclusive ? getReleaseCache(service) : await acquireSharedSearch(service);
+    const cacheKey = http.endpointKey;
+    const ownsExclusive = exclusiveHolder.getStore() === cacheKey;
+    const state = ownsExclusive ? getReleaseCache(cacheKey) : await acquireSharedSearch(cacheKey, service);
 
     try {
         // `retry: false`: the default timeout retry re-issues the whole request,
@@ -355,7 +456,7 @@ async function readReleases(http: ServiceHttp, service: string, query: string): 
         // response shape) would throw a bare TypeError out of `.filter` instead
         // of the ServiceError vocabulary every other failure here uses.
         if (!Array.isArray(raw)) {
-            throw new ServiceError('UpstreamError', service, `${http.apiRoot}/release did not return an array`);
+            throw new ServiceError('UpstreamError', service, `${http.apiRoot}/release did not return an array`, { status: 200 });
         }
 
         const fence = fencer(service);
@@ -400,12 +501,18 @@ async function readReleases(http: ServiceHttp, service: string, query: string): 
 
         return candidates;
     } catch (err) {
-        if (state.pendingGrabs.size > 0) {
+        if (isAmbiguousTransportError(err)) {
+            // A timed-out or dropped search may still be running on the *arr
+            // server after this call returns, so it could overwrite the cache
+            // even after an exclusive re-search. Hold a cooldown window so
+            // grabs for other scopes refuse unspent until it clears.
+            state.ambiguousUntil.set(query, Date.now() + RELEASE_SEARCH_TIMEOUT_MS);
+        } else if (state.pendingGrabs.size > 0) {
             state.unknownWrites.set(query, ++state.seq);
         }
         throw err;
     } finally {
-        if (!ownsExclusive) releaseSharedSearch(service, state);
+        if (!ownsExclusive) releaseSharedSearch(cacheKey, state);
     }
 }
 

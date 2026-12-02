@@ -18,7 +18,7 @@ import { logger } from '../core/logger.ts';
 import { unfenced } from '../core/titleMatch.ts';
 import type { IdentityResolver } from '../core/identity.ts';
 import { ArtistTitleRefusal, BookTitleRefusal, filmOrSeriesMatch, isFilmOrSeries, type FilmOrSeries, type MergedItem } from '../core/resolver.ts';
-import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
+import { assertNoPendingArrCommand, getWriteGuardScope } from '../services/arrCommandGuard.ts';
 import {
     hasMediaDetails,
     hasMetadataInspect,
@@ -179,23 +179,78 @@ const describeRetag = (f: RetagFile, service: string): string =>
     `${fileName(f.path, service)} (#${f.trackFileId}): ${f.changes.map(c => `${c.field} ${tagValue(c.oldValue)} → ${tagValue(c.newValue)}`).join('; ')}`;
 
 /**
- * Media-server items whose `fix_metadata` repair is in flight or waiting in
- * read-back (`afterWrite`). Moving the read-back out of the media server's
- * write lane lets other writes proceed, while this guard stops a second repair
- * of the same item from planning against the old mismatch and sending the
- * match and refresh again (#32).
+ * Media-server items whose `fix_metadata` repair is in flight, waiting in
+ * read-back (`afterWrite`), or cooling down after an ambiguous transport
+ * failure or an unverified refresh. Moving the read-back out of the media
+ * server's write lane lets other writes proceed, while this guard stops a
+ * second repair of the same item from planning against the old mismatch and
+ * sending the match and refresh again (#32).
+ *
+ * Scoped to the active write-guard scope (`ConfirmTokens`, which survives
+ * `Runtime.reload()`) and keyed by normalized backend endpoint + item id.
  */
-const activeRepairsByAdapter = new WeakMap<ServiceAdapter, Map<string, symbol>>();
-const repairItemKey = (itemId: string): string => itemId.trim().toLowerCase();
+type RepairGuardEntry =
+    | { state: 'active'; token: symbol }
+    | { state: 'cooldown'; token: symbol; until: number };
 
-function activeRepairsOf(adapter: ServiceAdapter): Map<string, symbol> {
-    let table = activeRepairsByAdapter.get(adapter);
+const activeRepairsByScope = new WeakMap<object, Map<string, RepairGuardEntry>>();
+const AMBIGUOUS_REPAIR_COOLDOWN_MS = 30_000;
+const repairItemKey = (adapter: ServiceAdapter, itemId: string): string =>
+    `${adapter.backendKey ?? adapter.id}\0${itemId.trim().toLowerCase()}`;
+
+function activeRepairsOf(scope: object): Map<string, RepairGuardEntry> {
+    let table = activeRepairsByScope.get(scope);
     if (table === undefined) {
         table = new Map();
-        activeRepairsByAdapter.set(adapter, table);
+        activeRepairsByScope.set(scope, table);
     }
     return table;
 }
+
+function readActiveRepair(adapter: ServiceAdapter, itemId: string): RepairGuardEntry | undefined {
+    const scope = getWriteGuardScope() ?? adapter;
+    const table = activeRepairsByScope.get(scope);
+    if (table === undefined) return undefined;
+    const key = repairItemKey(adapter, itemId);
+    const entry = table.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.state === 'cooldown' && Date.now() >= entry.until) {
+        table.delete(key);
+        return undefined;
+    }
+    return entry;
+}
+
+function activeRepairError(adapter: ServiceAdapter, label: string, entry: RepairGuardEntry): ServiceError {
+    if (entry.state === 'cooldown') {
+        return new ServiceError(
+            'UpstreamError',
+            adapter.id,
+            `${serverName(adapter)} recently started a fix_metadata repair for ${label} that has not been verified as settled yet`,
+            {
+                remedy: 'Wait a moment and run get_metadata_issues to check whether the refresh finished before starting another repair on this item.'
+            }
+        );
+    }
+    return new ServiceError(
+        'UpstreamError',
+        adapter.id,
+        `${serverName(adapter)} is still settling a fix_metadata repair for ${label}`,
+        {
+            remedy: 'Wait for the first repair to finish checking whether the refresh held before previewing or confirming another repair on this item.'
+        }
+    );
+}
+
+/**
+ * True when `repairMetadata` ended with a transport timeout or disconnect (no
+ * HTTP status), so the media server may still be executing the rematch or
+ * refresh in the background.
+ */
+const isAmbiguousRepairError = (err: unknown): boolean =>
+    err instanceof ServiceError &&
+    (err.kind === 'Timeout' || err.kind === 'Unreachable') &&
+    err.status === undefined;
 
 async function planRetag(adapter: Lidarr, artistId: string, files: readonly number[] | undefined): Promise<WritePlan> {
     await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: artistId });
@@ -772,29 +827,17 @@ export function registerFixMetadata(
             if (id !== undefined) {
                 const prefix = `${adapter.id}:`;
                 const rawItemId = id.startsWith(prefix) ? id.slice(prefix.length) : id;
-                if (activeRepairsByAdapter.get(adapter)?.has(repairItemKey(rawItemId)) === true) {
-                    throw new ServiceError(
-                        'UpstreamError',
-                        adapter.id,
-                        `${serverName(adapter)} is still settling a fix_metadata repair for item ${rawItemId}`,
-                        {
-                            remedy: 'Wait for the first repair to finish checking whether the refresh held before previewing or confirming another repair on this item.'
-                        }
-                    );
+                const active = readActiveRepair(adapter, rawItemId);
+                if (active !== undefined) {
+                    throw activeRepairError(adapter, `item ${rawItemId}`, active);
                 }
             }
             const viewer = await identity.resolve(user);
             const series = id !== undefined ? await resolveById(loader, id, adapter) : await resolve(loader, query ?? '', adapter, adapter.id === servers.secondary?.adapter.id);
 
-            if (activeRepairsByAdapter.get(adapter)?.has(repairItemKey(series.itemId)) === true) {
-                throw new ServiceError(
-                    'UpstreamError',
-                    adapter.id,
-                    `${serverName(adapter)} is still settling a fix_metadata repair for ${series.title} (${series.itemId})`,
-                    {
-                        remedy: 'Wait for the first repair to finish checking whether the refresh held before previewing or confirming another repair on this item.'
-                    }
-                );
+            const active = readActiveRepair(adapter, series.itemId);
+            if (active !== undefined) {
+                throw activeRepairError(adapter, `${series.title} (${series.itemId})`, active);
             }
 
             let parts: readonly (EpisodeRecord | MovieRecord)[];
@@ -1060,17 +1103,30 @@ ${note}`;
             // Guard this item before sending the repair so a concurrent preview
             // or a later confirmation released into the lane cannot plan a second
             // repair of the same item while this one is in flight or settling (#32).
-            const key = repairItemKey(series.itemId);
+            const guardScope = getWriteGuardScope() ?? adapter;
+            const key = repairItemKey(adapter, series.itemId);
             const guardToken = Symbol(`repair:${adapter.id}:${series.itemId}`);
-            const repairs = activeRepairsOf(adapter);
-            repairs.set(key, guardToken);
+            const repairs = activeRepairsOf(guardScope);
+            repairs.set(key, { state: 'active', token: guardToken });
             let settled: boolean;
             let matchedTo: { name: string; year?: string } | undefined;
             try {
                 // Exactly the id the preview named and the token bound.
                 ({ settled, matchedTo } = await adapter.repairMetadata(series.itemId, bound.providerId ?? {}));
             } catch (err) {
-                if (repairs.get(key) === guardToken) repairs.delete(key);
+                if (repairs.get(key)?.token === guardToken) {
+                    if (isAmbiguousRepairError(err)) {
+                        // The request timed out or dropped without an HTTP status;
+                        // the media server may still be running the rematch/refresh.
+                        repairs.set(key, {
+                            state: 'cooldown',
+                            token: guardToken,
+                            until: Date.now() + Math.max(timing.waitMs, AMBIGUOUS_REPAIR_COOLDOWN_MS)
+                        });
+                    } else {
+                        repairs.delete(key);
+                    }
+                }
                 throw err;
             }
             return {
@@ -1082,6 +1138,7 @@ ${note}`;
                 settled,
                 matchedTo,
                 read,
+                guardScope,
                 key,
                 guardToken
             };
@@ -1108,6 +1165,7 @@ ${note}`;
                       settled: boolean;
                       matchedTo?: { name: string; year?: string };
                       read: (locks?: boolean) => Promise<Reading>;
+                      guardScope: object;
                       key: string;
                       guardToken: symbol;
                   };
@@ -1118,7 +1176,8 @@ ${note}`;
                 return finishRetag(payload.adapter, payload.bound, run);
             }
 
-            const { adapter, series, providerId, before, settled, matchedTo, read, key, guardToken } = payload;
+            const { adapter, series, providerId, before, settled, matchedTo, read, guardScope, key, guardToken } = payload;
+            let keepCooldown = false;
             try {
                 const matched =
                     matchedTo === undefined ? '' : ` Matched to ${titled(matchedTo.name, matchedTo.year)}.`;
@@ -1163,6 +1222,7 @@ ${note}`;
                 const waited = `${Math.round(waitedMs / 1000)} seconds`;
 
                 if (after === undefined) {
+                    keepCooldown = !settled && timing.waitMs > 0;
                     return {
                         mismatchesBefore: b,
                         comparedBefore: before.compared,
@@ -1176,6 +1236,8 @@ ${note}`;
                     lockedBefore === 0
                         ? ''
                         : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
+
+                keepCooldown = !held && !settled && timing.waitMs > 0;
 
                 /**
                  * The write succeeding and the problem being fixed are two different
@@ -1210,9 +1272,18 @@ ${note}`;
                                   : 'The server queues the refresh and finishes it in the background. ') +
                               'Run get_metadata_issues again in a few minutes. If they are still there, this repair does not fix them.'
                 };
+            } catch (err) {
+                keepCooldown = !settled && timing.waitMs > 0;
+                throw err;
             } finally {
-                const repairs = activeRepairsByAdapter.get(adapter);
-                if (repairs?.get(key) === guardToken) repairs.delete(key);
+                const repairs = activeRepairsByScope.get(guardScope);
+                if (repairs?.get(key)?.token === guardToken) {
+                    if (keepCooldown) {
+                        repairs.set(key, { state: 'cooldown', token: guardToken, until: Date.now() + timing.waitMs });
+                    } else {
+                        repairs.delete(key);
+                    }
+                }
             }
         }
     });

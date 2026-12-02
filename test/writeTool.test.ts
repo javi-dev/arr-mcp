@@ -1723,6 +1723,22 @@ describe('write tool harness: prepareConfirm runs slow reads outside the lane (#
         const token = (await h.call('delete_media', { id: '5' })).structuredContent.confirm_token;
         await expect(h.call('delete_media', { id: '5', confirm: token })).rejects.toThrow(/called enter more than once/);
     });
+
+    it('still settles afterWrite and the audit row if prepareConfirm throws after enter succeeded', async () => {
+        const afterWrite = vi.fn(async () => ({ cleaned: true }));
+        const h = buildHarness({
+            prepareConfirm: async ({ id }, _adapter, ctx) => {
+                await ctx.enter({ ...PLAN, target: id });
+                throw new Error('cleanup failed after enter');
+            },
+            plan: ({ id }, _adapter, prepared) => Promise.resolve((prepared as WritePlan | undefined) ?? { ...PLAN, target: id }),
+            afterWrite
+        });
+        const token = (await h.call('delete_media', { id: '5' })).structuredContent.confirm_token;
+        await expect(h.call('delete_media', { id: '5', confirm: token })).rejects.toThrow(/cleanup failed after enter/);
+        expect(afterWrite).toHaveBeenCalledTimes(1);
+        expect(outcomes(h)).toEqual(['unconfirmed', 'applied']);
+    });
 });
 
 describe('rawTarget', () => {

@@ -3,7 +3,7 @@ import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import type { ArrKind } from '../core/resolver.ts';
 import { arrItemId, awaitArrCommand, postArrCommand, renamedCount } from './arrCommands.ts';
-import { registerPendingArrCommand } from './arrCommandGuard.ts';
+import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
 import { startRenameThroughTemporaryFormat } from './arrRename.ts';
 import { readArrQueue } from './arrQueue.ts';
 import { usenetRerun } from './arrRecord.ts';
@@ -860,8 +860,34 @@ export async function startArrEpisodeRemap(
         ...(file.indexerFlags === undefined ? {} : { indexerFlags: file.indexerFlags })
     }));
 
-    const remap = await postArrCommand(http, service, { name: 'ManualImport', files });
-    await awaitArrCommand(http, service, remap.commandId);
+    let remap: CommandHandle;
+    try {
+        remap = await postArrCommand(http, service, { name: 'ManualImport', files });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) {
+            registerUnsettledArrCommand(owner, http, {
+                service,
+                kind: 'series',
+                itemId: String(id),
+                commandName: 'ManualImport'
+            });
+        }
+        throw err;
+    }
+    const remapGuard = registerPendingArrCommand(owner, http, {
+        service,
+        kind: 'series',
+        itemId: String(id),
+        commandName: 'ManualImport',
+        commandId: remap.commandId
+    });
+    try {
+        await awaitArrCommand(http, service, remap.commandId);
+    } catch (err) {
+        remapGuard.markUnsettled();
+        throw err;
+    }
+    remapGuard.markSettled();
 
     // `resolveEpisodeRemap` refuses a file without a path, so the filter drops
     // nothing: it is how that guarantee reaches the type.
@@ -1002,11 +1028,24 @@ async function startRenameRemappedFiles(
         wants: fenceText(r.newPath ?? '', { service, field: 'path' })
     }));
 
-    const rename = await postArrCommand(http, service, {
-        name: 'RenameFiles',
-        seriesId,
-        files: free.map(r => r.episodeFileId)
-    });
+    let rename: CommandHandle;
+    try {
+        rename = await postArrCommand(http, service, {
+            name: 'RenameFiles',
+            seriesId,
+            files: free.map(r => r.episodeFileId)
+        });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) {
+            registerUnsettledArrCommand(owner, http, {
+                service,
+                kind: 'series',
+                itemId: String(seriesId),
+                commandName: 'RenameFiles'
+            });
+        }
+        throw err;
+    }
     const guard = registerPendingArrCommand(owner, http, {
         service,
         kind: 'series',

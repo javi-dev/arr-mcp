@@ -251,6 +251,7 @@ export class PlexAdapter
 {
     readonly type: ServiceId = 'plex';
     readonly id: string = 'plex';
+    readonly backendKey: string;
     readonly tokenOwnerOnly = true;
     readonly unlockHow = 'Edit, then the lock icon beside the field';
     readonly #http: ServiceHttp;
@@ -260,6 +261,7 @@ export class PlexAdapter
 
     constructor(config: Omit<ConfigByService['plex'], 'allow_metadata_repair'>, fetchImpl: typeof fetch = fetch) {
         this.#http = new ServiceHttp('plex', config, plexToken(config.api_key), fetchImpl);
+        this.backendKey = this.#http.endpointKey;
         this.#defaultUser = config.default_user;
     }
 

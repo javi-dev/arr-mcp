@@ -20,7 +20,7 @@ import {
     type ReleaseSearchCapable,
     type ServiceAdapter
 } from '../services/types.ts';
-import { arrReleaseScopeKey, beginArrGrab, RELEASE_SEARCH_TIMEOUT_MS } from '../services/arrRelease.ts';
+import { arrReleaseScopeKey, beginArrGrab, RELEASE_SEARCH_TIMEOUT_MS, runWithReleaseSearchSignal } from '../services/arrRelease.ts';
 import { arrSubject, CROSS_CHECK_BUDGET_MS } from './crossChecks.ts';
 import { registerWriteTool, type WriteContext, type WritePlan } from './write.ts';
 import { TIMED_OUT, withTimeout } from '../core/timeout.ts';
@@ -289,7 +289,14 @@ export function registerGrabRelease(
                     'To take a different file, pick one from get_releases and pass its `guid` and `indexer_id`.',
                     'The download appears in get_queue and can be removed again with remove_queue_item.'
                 ],
-                args: { guid: top.guid, indexerId: top.indexerId }
+                args: {
+                    id,
+                    ...(season === undefined ? {} : { season }),
+                    ...(episode === undefined ? {} : { episode }),
+                    ...(album === undefined ? {} : { album }),
+                    guid: top.guid,
+                    indexerId: top.indexerId
+                }
             };
         }
 
@@ -363,12 +370,20 @@ export function registerGrabRelease(
             target: releaseTarget(adapter.id, match.guid),
             summary: `Grab ${match.title} from ${match.indexer} for ${adapter.id}.`,
             effects,
-            // Both, because both decide what apply() sends. A token that
-            // bound only the guid would carry across a different indexer.
-            // From the match, not the arguments: on the title form the
-            // caller sent neither, and the confirm re-resolves the title,
-            // so a re-search that maps it to another row voids the token.
-            args: { guid: match.guid, indexerId: match.indexerId },
+            // Bind the item and scope alongside guid and indexerId so a token
+            // issued for one movie/series/album cannot validate against a
+            // different item even when an indexer returns the same release guid
+            // for both. From the match on guid/indexerId: on the title form the
+            // caller sent neither, and the confirm re-resolves the title, so a
+            // re-search that maps it to another row voids the token.
+            args: {
+                id,
+                ...(season === undefined ? {} : { season }),
+                ...(episode === undefined ? {} : { episode }),
+                ...(album === undefined ? {} : { album }),
+                guid: match.guid,
+                indexerId: match.indexerId
+            },
             ...arrSubject(adapter, name)
         };
     }
@@ -405,48 +420,77 @@ export function registerGrabRelease(
                 return ctx.enter(prepared);
             }
 
-            const guard = beginArrGrab(adapter.id);
-            try {
-                let prepared = await buildGrabPlan(args);
-                if (ctx.signal?.aborted === true) {
-                    throw ctx.unspent('the request was cancelled while searching for releases');
-                }
-                const scope = arrReleaseScopeKey(adapter.type, {
-                    id: args.id ?? '',
-                    ...(args.season === undefined ? {} : { season: args.season }),
-                    ...(args.episode === undefined ? {} : { episode: args.episode }),
-                    ...(args.album === undefined ? {} : { album: args.album })
-                });
-                const exclusive = await guard.withExclusive(ctx.signal, async () => {
-                    const chosenGuid = prepared.args?.guid;
-                    const chosenIndexer = prepared.args?.indexerId;
-                    if (
-                        typeof chosenGuid === 'string' &&
-                        typeof chosenIndexer === 'number' &&
-                        guard.wasOverwritten(scope, chosenIndexer, chosenGuid)
-                    ) {
-                        // Another search for a different item may have overwritten this release
-                        // in the *arr cache. Re-run the search exclusively while still outside
-                        // the write lane so the POST grabs against this item's mapping.
-                        prepared = await buildGrabPlan(args);
-                        if (ctx.signal?.aborted === true) {
-                            throw ctx.unspent('the request was cancelled while re-verifying the release');
-                        }
+            const arrType = adapter.type;
+            const cacheKey = adapter.backendKey ?? adapter.id;
+            const guard = beginArrGrab(cacheKey);
+            const ambiguousError = (): Error =>
+                ctx.unspent(
+                    `another release search on ${adapter.id} ended without a definitive response and may still be writing the release cache`,
+                    ' once that search window has passed'
+                );
+
+            return runWithReleaseSearchSignal(ctx.signal, async () => {
+                try {
+                    let prepared = await buildGrabPlan(args);
+                    if (ctx.signal?.aborted === true) {
+                        throw ctx.unspent('the request was cancelled while searching for releases');
                     }
-                    return ctx.enter(prepared);
-                });
-                if (!exclusive.acquired) {
-                    throw ctx.unspent(
-                        exclusive.why === 'timeout'
-                            ? `another release search on ${adapter.id} was still running after ${RELEASE_SEARCH_TIMEOUT_MS / 1000} seconds`
-                            : `the request was cancelled while waiting for another release search on ${adapter.id} to finish`,
-                        ' once that search has finished'
-                    );
+                    const scope = arrReleaseScopeKey(arrType, {
+                        id: args.id ?? '',
+                        ...(args.season === undefined ? {} : { season: args.season }),
+                        ...(args.episode === undefined ? {} : { episode: args.episode }),
+                        ...(args.album === undefined ? {} : { album: args.album })
+                    });
+                    if (guard.hasAmbiguousSearch(scope)) {
+                        throw ambiguousError();
+                    }
+
+                    // Enter the write lane first without holding the exclusive
+                    // release-cache lock, so `get_releases` stays unblocked while
+                    // this grab waits for the lane. Once inside the lane, acquire
+                    // exclusive access (strict lock order: writeLane -> exclusive,
+                    // preventing deadlock and multi-grab livelock), re-search if
+                    // another scope overwrote `(indexerId, guid)`, and POST.
+                    return await ctx.enter(prepared, async run => {
+                        if (guard.hasAmbiguousSearch(scope)) {
+                            throw ambiguousError();
+                        }
+                        const exclusive = await guard.withExclusive(ctx.signal, async () => {
+                            if (guard.hasAmbiguousSearch(scope)) {
+                                throw ambiguousError();
+                            }
+                            const chosenGuid = prepared.args?.guid;
+                            const chosenIndexer = prepared.args?.indexerId;
+                            if (
+                                typeof chosenGuid === 'string' &&
+                                typeof chosenIndexer === 'number' &&
+                                guard.wasOverwritten(scope, chosenIndexer, chosenGuid)
+                            ) {
+                                // Another search for a different item may have overwritten
+                                // this release in the *arr cache. Re-run the search
+                                // exclusively so the POST grabs against this item's mapping.
+                                guard.markRefreshed();
+                                prepared = await buildGrabPlan(args);
+                                if (ctx.signal?.aborted === true) {
+                                    throw ctx.unspent('the request was cancelled while re-verifying the release');
+                                }
+                            }
+                            return run(prepared);
+                        });
+                        if (!exclusive.acquired) {
+                            throw ctx.unspent(
+                                exclusive.why === 'timeout'
+                                    ? `another release search on ${adapter.id} was still running after ${RELEASE_SEARCH_TIMEOUT_MS / 1000} seconds`
+                                    : `the request was cancelled while waiting for another release search on ${adapter.id} to finish`,
+                                ' once that search has finished'
+                            );
+                        }
+                        return exclusive.value;
+                    });
+                } finally {
+                    guard.finish();
                 }
-                return exclusive.value;
-            } finally {
-                guard.finish();
-            }
+            });
         },
 
         plan(args, _adapter, prepared): Promise<WritePlan> {

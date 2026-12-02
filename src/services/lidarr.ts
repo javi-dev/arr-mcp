@@ -9,7 +9,7 @@ import type { IndexInput } from '../core/resolver.ts';
 import { readMetadataProfiles, readProfileNames, readQualityProfiles, readRootFolders, readTagNames, readTags, tagLabels } from './arrAdd.ts';
 import { findArrBlocklistEntry, readArrBlocklist, removeArrBlocklistItem } from './arrBlocklist.ts';
 import { awaitArrCommand, postArrCommand, readArrCommands, refreshArrItem, renameArrItem } from './arrCommands.ts';
-import { registerPendingArrCommand } from './arrCommandGuard.ts';
+import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
 import { arrGrabRecorded, traceArrDownload } from './arrDownloadTrace.ts';
 import { findArrHistoryForFail, markArrHistoryFailed, readArrHistory, readArrRedownloadFailedConfig } from './arrHistory.ts';
 import { listArrImportCandidates, runArrManualImport } from './arrManualImport.ts';
@@ -530,11 +530,13 @@ export class LidarrAdapter
         const artist = album.artist?.artistName;
         const year = yearOf(album.releaseDate);
 
+        const artistId = album.artistId ?? album.artist?.id;
         return {
             label: `${title}${artist === undefined ? '' : ` by ${fenceText(artist, { service: this.id, field: 'artist' })}`}${
                 year === undefined ? '' : ` (${year})`
             }`,
-            monitored: album.monitored ?? false
+            monitored: album.monitored ?? false,
+            ...(typeof artistId === 'number' && Number.isInteger(artistId) && artistId > 0 ? { artistId } : {})
         };
     }
 
@@ -1010,7 +1012,20 @@ export class LidarrAdapter
      */
     async startRetagFiles(id: string, trackFileIds: readonly number[]): Promise<SentWrite<RetagRun>> {
         const artistId = this.numericId('artist', id);
-        const handle = await postArrCommand(this.http, this.id, { name: 'RetagFiles', artistId, files: [...trackFileIds] });
+        let handle: CommandHandle;
+        try {
+            handle = await postArrCommand(this.http, this.id, { name: 'RetagFiles', artistId, files: [...trackFileIds] });
+        } catch (err) {
+            if (isAmbiguousTransportError(err)) {
+                registerUnsettledArrCommand(this, this.http, {
+                    service: this.id,
+                    kind: 'artist',
+                    itemId: String(artistId),
+                    commandName: 'RetagFiles'
+                });
+            }
+            throw err;
+        }
         const guard = registerPendingArrCommand(this, this.http, {
             service: this.id,
             kind: 'artist',

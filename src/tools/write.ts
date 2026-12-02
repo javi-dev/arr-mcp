@@ -12,6 +12,7 @@ import type { CrossCheckProfile, CrossCheckSubject, CrossChecker } from './cross
 import type { LibraryLoader } from './library.ts';
 import { resolveTarget, type ServiceTarget } from './serviceTarget.ts';
 import type { ServiceId } from '../config/schema.ts';
+import { runWithWriteGuardScope } from '../services/arrCommandGuard.ts';
 import type { ServiceAdapter } from '../services/types.ts';
 
 /**
@@ -107,8 +108,18 @@ export type LaneEntered = { readonly [LANE_ENTERED]: ToolReply | (() => Promise<
 export type PrepareConfirmContext<Prepared> = {
     /** The request's cancellation signal, when the transport provides one. */
     signal: AbortSignal | undefined;
-    /** Enters the instance's write lane, runs `plan` with `prepared`, checks the token and runs `apply`. Call once. */
-    enter: (prepared: Prepared) => Promise<LaneEntered>;
+    /**
+     * Enters the instance's write lane, runs `plan` with `prepared`, checks the
+     * token and runs `apply`. Call once. When `around` is supplied, it runs
+     * inside the lane around `run` (which executes `plan`, token check and
+     * `apply`, optionally with a refreshed `prepared` value), so a tool can
+     * acquire a narrower guard after owning the lane instead of holding it
+     * across the lane wait.
+     */
+    enter: (
+        prepared: Prepared,
+        around?: (run: (nextPrepared?: Prepared) => Promise<LaneEntered>) => Promise<LaneEntered>
+    ) => Promise<LaneEntered>;
     /** Builds the standard unspent-token refusal and logs it as denied, for cancellation or wait timeouts before `enter`. */
     unspent: (detail: string, when?: string) => Error;
 };
@@ -426,10 +437,11 @@ function writeInput(schema: z.ZodObject): z.ZodObject {
 
 /**
  * How long a confirmed write waits for its instance. A write that only reads
- * after its last change does so outside the lane (`afterWrite`), but some
- * still take minutes inside it (an *arr command a rename or import waits on,
- * a Jellyfin identify, a grab's indexer search), and a client stops waiting
- * long before that, so a write queued behind one is refused rather than
+ * after its last change does so outside the lane (`afterWrite`), and slow
+ * release re-searches run before entering it (`prepareConfirm`), but some
+ * writes still take minutes inside it (an *arr `ManualImport` or rotated-rename
+ * first pass, a Jellyfin identify, a Profilarr sync), and a client stops
+ * waiting long before that, so a write queued behind one is refused rather than
  * landing after its caller was told it failed.
  */
 const LANE_WAIT_MS = 30_000;
@@ -699,7 +711,9 @@ export function registerWriteTool<
         // Every refusal and failure leaves through here, so one scrub covers all of them.
         async (raw: Record<string, unknown>, ctx?: unknown) => {
             try {
-                return await handle(raw, (ctx as { mcpReq?: { signal?: AbortSignal } } | undefined)?.mcpReq?.signal);
+                return await runWithWriteGuardScope(confirm, () =>
+                    handle(raw, (ctx as { mcpReq?: { signal?: AbortSignal } } | undefined)?.mcpReq?.signal)
+                );
             } catch (err) {
                 throw scrubbedError(err);
             }
@@ -1188,13 +1202,32 @@ export function registerWriteTool<
         };
         if (spec.prepareConfirm !== undefined) {
             let entered = false;
-            const enter = async (prepared: Prepared): Promise<LaneEntered> => {
+            let ranProceed = false;
+            let enteredReply: ToolReply | (() => Promise<ToolReply>) | undefined;
+            const enter: PrepareConfirmContext<Prepared>['enter'] = async (prepared, around) => {
                 if (entered) throw new Error(`${spec.name} prepareConfirm called enter more than once`);
                 entered = true;
                 if (signal?.aborted === true) {
                     throw unspent(rawTarget(args), 'the request was cancelled while this write was being prepared');
                 }
-                return { [LANE_ENTERED]: await enterInLane(prepared) };
+                const turn = await inLane(service, signal, async () => {
+                    const run = async (nextPrepared: Prepared = prepared): Promise<LaneEntered> => {
+                        if (ranProceed) throw new Error(`${spec.name} prepareConfirm called run more than once`);
+                        ranProceed = true;
+                        const reply = await proceed(nextPrepared);
+                        enteredReply = reply;
+                        return { [LANE_ENTERED]: reply };
+                    };
+                    return around === undefined ? run(prepared) : around(run);
+                });
+                if (turn.ran) return turn.value;
+                throw unspent(
+                    rawTarget(args),
+                    turn.why === 'busy'
+                        ? `another confirmed write to ${service} was still running after ${LANE_WAIT_MS / 1000} seconds`
+                        : `the request was cancelled while it waited for another confirmed write to ${service} to finish`,
+                    ' once that write has finished'
+                );
             };
             let result: LaneEntered;
             try {
@@ -1204,7 +1237,17 @@ export function registerWriteTool<
                     unspent: (detail, when) => unspent(rawTarget(args), detail, when)
                 });
             } catch (err) {
-                if (!entered && !(err instanceof UnspentError)) refused(service, err);
+                if (enteredReply !== undefined) {
+                    // `apply` already landed in the lane; settle `afterWrite` and the
+                    // audit row even though `prepareConfirm` threw while unwinding.
+                    try {
+                        await finish(enteredReply);
+                    } catch (finishErr) {
+                        logger.warn({ tool: spec.name, err: finishErr }, 'afterWrite failed while unwinding prepareConfirm error');
+                    }
+                    throw err;
+                }
+                if (!ranProceed && !(err instanceof UnspentError)) refused(service, err);
                 throw err;
             }
             return finish(result[LANE_ENTERED]);

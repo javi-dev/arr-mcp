@@ -3,8 +3,8 @@ import { fenceText } from '../core/fence.ts';
 import type { ServiceHttp } from '../core/http.ts';
 import { logger } from '../core/logger.ts';
 import { awaitArrCommand, postArrCommand, renamedCount } from './arrCommands.ts';
-import { registerPendingArrCommand } from './arrCommandGuard.ts';
-import type { HealthCheck, SentWrite } from './types.ts';
+import { isAmbiguousTransportError, registerPendingArrCommand, registerUnsettledArrCommand } from './arrCommandGuard.ts';
+import type { CommandHandle, HealthCheck, SentWrite } from './types.ts';
 
 /**
  * Renaming a set of files whose names are each other's.
@@ -277,10 +277,38 @@ const renamePass = async (
     service: string,
     seriesId: number,
     fileIds: number[],
-    remedy: string
+    remedy: string,
+    owner: object
 ): Promise<number | undefined> => {
-    const queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
-    const settled = await awaitArrCommand(http, service, queued.commandId);
+    let queued: CommandHandle;
+    try {
+        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) {
+            registerUnsettledArrCommand(owner, http, {
+                service,
+                kind: 'series',
+                itemId: String(seriesId),
+                commandName: 'RenameFiles'
+            });
+        }
+        throw err;
+    }
+    const guard = registerPendingArrCommand(owner, http, {
+        service,
+        kind: 'series',
+        itemId: String(seriesId),
+        commandName: 'RenameFiles',
+        commandId: queued.commandId
+    });
+    let settled: Awaited<ReturnType<typeof awaitArrCommand>>;
+    try {
+        settled = await awaitArrCommand(http, service, queued.commandId);
+    } catch (err) {
+        guard.markUnsettled();
+        throw err;
+    }
+    guard.markSettled();
     if (settled.status !== 'completed') {
         throw new ServiceError('UpstreamError', service, `${service}'s RenameFiles command ended ${settled.status}`, { remedy });
     }
@@ -329,7 +357,8 @@ export async function startRenameThroughTemporaryFormat(
             service,
             seriesId,
             fileIds,
-            `The naming format has been put back. The reassignment is applied and correct; the filenames are not. Check ${service}'s log, then run trigger_scan with action "rename" on this series.`
+            `The naming format has been put back. The reassignment is applied and correct; the filenames are not. Check ${service}'s log, then run trigger_scan with action "rename" on this series.`,
+            owner
         );
         if (first !== undefined && first < fileIds.length) {
             throw new ServiceError(
@@ -349,7 +378,20 @@ export async function startRenameThroughTemporaryFormat(
     // because the first pass moved every one of these files off it. The
     // command is posted and registered before returning so the write lane can
     // be released while conflicting same-series writes stay guarded.
-    const queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
+    let queued: CommandHandle;
+    try {
+        queued = await postArrCommand(http, service, { name: 'RenameFiles', seriesId, files: fileIds });
+    } catch (err) {
+        if (isAmbiguousTransportError(err)) {
+            registerUnsettledArrCommand(owner, http, {
+                service,
+                kind: 'series',
+                itemId: String(seriesId),
+                commandName: 'RenameFiles'
+            });
+        }
+        throw err;
+    }
     const guard = registerPendingArrCommand(owner, http, {
         service,
         kind: 'series',
