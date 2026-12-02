@@ -23,6 +23,7 @@ import {
     tagLabels
 } from './arrAdd.ts';
 import { readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
+import { createArrTag, deleteArrTag, readArrTagDetails, renameArrTag } from './arrTags.ts';
 import { findArrHistoryForFail, markArrHistoryFailed, readArrHistory, readArrRedownloadFailedConfig } from './arrHistory.ts';
 import { arrGrabRecorded, traceArrDownload } from './arrDownloadTrace.ts';
 import { postArrCommand, readArrCommands, refreshArrItem, renameArrItem } from './arrCommands.ts';
@@ -102,6 +103,8 @@ import {
     type ReleaseSearchCapable,
     type RootFolder,
     type Tag,
+    type TagDetail,
+    type TagManageCapable,
     type RemoveQueueOptions,
     type SearchCapable,
     type SearchHit,
@@ -198,6 +201,7 @@ export class SonarrAdapter
         QueueRemoveCapable,
         MediaDeleteCapable,
         MediaAddCapable,
+        TagManageCapable,
         MediaUpdateCapable,
         LibraryMaintenanceCapable,
         CommandStatusCapable,
@@ -321,6 +325,27 @@ export class SonarrAdapter
 
     async listTags(): Promise<Tag[]> {
         return readTags(this.http, this.id);
+    }
+
+    async listTagDetails(): Promise<TagDetail[]> {
+        return readArrTagDetails(this.http, this.id);
+    }
+
+    async createTag(label: string): Promise<Tag> {
+        const tag = await createArrTag(this.http, this.id, label);
+        this.libraryCache.clear();
+        return tag;
+    }
+
+    async renameTag(id: number, label: string): Promise<Tag> {
+        const tag = await renameArrTag(this.http, this.id, id, label);
+        this.libraryCache.clear();
+        return tag;
+    }
+
+    async deleteTag(id: number): Promise<void> {
+        await deleteArrTag(this.http, this.id, id);
+        this.libraryCache.clear();
     }
 
     async readProfileDiagnostics(): Promise<ProfileDiagnosticsData> {

@@ -20,6 +20,7 @@ import { arrRecentLogs, arrStartLibraryScan } from './arrSystem.ts';
 import { readArrWanted } from './arrWanted.ts';
 import { readSeedCriteria } from './arrSeedCriteria.ts';
 import { readArrProfileDiagnostics, readArrQualityProfile, updateArrQualityProfile } from './arrProfiles.ts';
+import { createArrTag, deleteArrTag, readArrTagDetails, renameArrTag } from './arrTags.ts';
 import {
     type AddCandidate,
     type AddMediaOptions,
@@ -91,6 +92,8 @@ import {
     type SearchTriggerCapable,
     type ServiceAdapter,
     type Tag,
+    type TagDetail,
+    type TagManageCapable,
     type TagRepairCapable,
     type WantedCapable,
     type WantedItem,
@@ -321,6 +324,7 @@ export class LidarrAdapter
         MetadataProfileCapable,
         MediaUpdateCapable,
         MediaDeleteCapable,
+        TagManageCapable,
         TagRepairCapable
 {
     protected readonly scanTask = LIBRARY_SCAN_TASK;
@@ -803,6 +807,27 @@ export class LidarrAdapter
 
     async listTags(): Promise<Tag[]> {
         return readTags(this.http, this.id);
+    }
+
+    async listTagDetails(): Promise<TagDetail[]> {
+        return readArrTagDetails(this.http, this.id);
+    }
+
+    async createTag(label: string): Promise<Tag> {
+        const tag = await createArrTag(this.http, this.id, label);
+        this.libraryCache.clear();
+        return tag;
+    }
+
+    async renameTag(id: number, label: string): Promise<Tag> {
+        const tag = await renameArrTag(this.http, this.id, id, label);
+        this.libraryCache.clear();
+        return tag;
+    }
+
+    async deleteTag(id: number): Promise<void> {
+        await deleteArrTag(this.http, this.id, id);
+        this.libraryCache.clear();
     }
 
     async listMetadataProfiles(): Promise<QualityProfile[]> {

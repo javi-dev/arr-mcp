@@ -1718,3 +1718,28 @@ describe('mark_history_failed spec contracts', () => {
         expect(specDeclaresField(doc, cfgSchema, 'autoRedownloadFailedFromInteractiveSearch')).toBe(true);
     });
 });
+
+describe('manage_tag spec contracts', () => {
+    it.each([
+        ['radarr', '/api/v3', 'movieIds', 'releaseProfileIds'],
+        ['sonarr', '/api/v3', 'seriesIds', 'restrictionIds'],
+        ['lidarr', '/api/v1', 'artistIds', 'restrictionIds']
+    ] as const)(
+        '%s declares GET/POST %s/tag, PUT/DELETE %s/tag/{id}, and GET %s/tag/detail usage fields',
+        (service, apiRoot, mediaField, ruleField) => {
+            const doc = read(`specs/${service}.json`) as {
+                paths?: Record<string, Record<string, unknown>>;
+            };
+            expect(doc.paths?.[`${apiRoot}/tag`]?.['get'], `${service} lost GET ${apiRoot}/tag`).toBeDefined();
+            expect(doc.paths?.[`${apiRoot}/tag`]?.['post'], `${service} lost POST ${apiRoot}/tag`).toBeDefined();
+            expect(doc.paths?.[`${apiRoot}/tag/{id}`]?.['put'], `${service} lost PUT ${apiRoot}/tag/{id}`).toBeDefined();
+            expect(doc.paths?.[`${apiRoot}/tag/{id}`]?.['delete'], `${service} lost DELETE ${apiRoot}/tag/{id}`).toBeDefined();
+
+            const detailSchema = resolveResponseSchema(doc, `${apiRoot}/tag/detail`, 'get');
+            expect(detailSchema, `${service} lost GET ${apiRoot}/tag/detail`).toBeDefined();
+            for (const field of ['id', 'label', mediaField, ruleField, 'indexerIds', 'notificationIds', 'delayProfileIds', 'importListIds', 'downloadClientIds', 'autoTagIds']) {
+                expect(specDeclaresField(doc, detailSchema, field), `${service} lost ${field} on TagDetailsResource`).toBe(true);
+            }
+        }
+    );
+});

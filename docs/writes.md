@@ -49,6 +49,7 @@ write, and says which permission to enable.
 | `sync_database` | safe | `safe_write` |
 | `remove_blocklist_item` | safe | `safe_write` |
 | `mark_history_failed` | destructive | `destructive` |
+| `manage_tag` | safe; destructive for `delete` | `safe_write`; `destructive` for `delete` |
 | `manage_indexer` | safe | `safe_write` |
 | `delete_indexer` | destructive | `destructive` |
 | `remove_queue_item` | destructive | `destructive` |
@@ -100,6 +101,16 @@ release. It leaves already-imported files on disk untouched and needs no queue
 row. The preview checks `/config/downloadclient` and warns when Redownload
 Failed is on or cannot be determined, and binds the observed setting into the
 confirmation token so a change between preview and confirmation asks again.
+
+`manage_tag` spans both tiers. Creating tags (`create`) and renaming a tag
+(`rename`) need only `safe_write`: creating adds definitions without touching
+any item or rule, and renaming keeps every id-based reference attached and is
+reversed by renaming back. Deleting a tag (`delete`) needs `destructive`: it
+permanently removes the tag and strips it from every referencing movie, series,
+artist, indexer, notification and rule, and recreating the same label gets a
+new id that does not restore those associations. Both `rename` and `delete`
+read `/tag/detail` to report usage counts in the preview and bind those counts
+into the confirmation token.
 
 `fix_profile` is destructive because the profile decides what an instance
 grabs from then on, and the old minimum comes back only by editing it by hand;
@@ -576,6 +587,12 @@ exercise. Where the tool has its own section, the same path carries an
 | `mark_history_failed` | `sonarr` | Marking a history event failed and reading `/api/v3/config/downloadclient` | Built from Sonarr's OpenAPI spec and unit mocks; never run against a live Sonarr |
 | `mark_history_failed` | `whisparr` | Marking a history event failed and reading `/api/v3/config/downloadclient` | Built from Whisparr's OpenAPI spec (matching Sonarr) and unit mocks; never run against a live Whisparr |
 | `mark_history_failed` | `lidarr` | Marking a history event failed and reading `/api/v1/config/downloadclient` | Built from Lidarr's OpenAPI spec and unit mocks; never run against a live Lidarr |
+| `manage_tag` | `radarr` | Creating, renaming, deleting tags and reading `/api/v3/tag/detail` | Built from Radarr's OpenAPI spec and unit mocks; never run against a live Radarr |
+| `manage_tag` | `sonarr` | Creating, renaming, deleting tags and reading `/api/v3/tag/detail` | Built from Sonarr's OpenAPI spec and unit mocks; never run against a live Sonarr |
+| `manage_tag` | `lidarr` | Creating, renaming, deleting tags and reading `/api/v1/tag/detail` | Built from Lidarr's OpenAPI spec and unit mocks; never run against a live Lidarr |
+| `update_media` | `radarr` | Creating missing tags with `create_missing_tags: true` | Built from Radarr's OpenAPI spec and unit mocks; never run against a live Radarr |
+| `update_media` | `sonarr` | Creating missing tags with `create_missing_tags: true` | Built from Sonarr's OpenAPI spec and unit mocks; never run against a live Sonarr |
+| `update_media` | `lidarr` | Creating missing tags with `create_missing_tags: true` | Built from Lidarr's OpenAPI spec and unit mocks; never run against a live Lidarr |
 | `remove_queue_item` | `shelfmark` | Cancelling a Prowlarr row | Mock-only; the live Shelfmark has not been asked to cancel one |
 | `remove_queue_item` | `grimmory` | Discarding a Bookdrop file | Mock-only; no discard response was ever captured |
 | `remove_queue_item` | `qbittorrent` | Removing a torrent, with or without its files | No qBittorrent on the maintainer's stack |
