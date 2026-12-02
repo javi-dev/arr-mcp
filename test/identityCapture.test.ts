@@ -822,7 +822,7 @@ describe('SABnzbd server config join in memory (#39)', () => {
 
         // Single-label configured hosts (case-insensitive DNS, hex-like 4-char host `feed`, and Dutch `rapporteerde:`) preserve per-server aliases.
         const singleHostServers = [
-            { name: 'old.example.test', host: 'edited', port: 563 },
+            { name: 'old.example.test', host: 'edited', port: 563, displayname: 'apikey' },
             { name: 'second.example.test', host: 'feed', port: 563 },
             { name: 'third.example.test', host: 'eu', port: 563 }
         ];
@@ -839,7 +839,8 @@ describe('SABnzbd server config join in memory (#39)', () => {
                     { text: 'Failed to connect to edited.' },
                     { text: 'Server editedrapporteerde: 481 Authentication failed for user1' },
                     { text: 'Server feedrapporteerde: 481 Authentication failed for user1' },
-                    { text: 'TLS certificate rejected for EU.' }
+                    { text: 'TLS certificate rejected for EU.' },
+                    { text: 'Authentication failed (apikey=demo-value)' }
                 ]
             },
             singleHostStats,
@@ -850,7 +851,8 @@ describe('SABnzbd server config join in memory (#39)', () => {
                 { text: 'Failed to connect to news1.example.test.' },
                 { text: 'Server news1.example.testrapporteerde: 481 (provider response redacted)' },
                 { text: 'Server news2.example.testrapporteerde: 481 (provider response redacted)' },
-                { text: 'TLS certificate rejected for news3.example.test.' }
+                { text: 'TLS certificate rejected for news3.example.test.' },
+                { text: 'Authentication failed (apikey=__REDACTED__)' }
             ]
         });
         expect(anonymiseSabnzbdWarnings(singleHostOut, singleHostStats, singleHostServers)).toEqual(singleHostOut);

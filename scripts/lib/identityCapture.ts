@@ -1444,7 +1444,6 @@ const splitHostPort = (token: string): { host: string; port?: string } => {
     return { host: unbracket(token) };
 };
 
-const PLACEHOLDER_WITH_PORT = /^news[1-9]\d*\.example\.test(?::\d+)?$/i;
 const DOC_V6_PROTECTED = /^2001:db8(?::[0-9a-f]{0,4})+(?::\d+)?$/i;
 const DOC_V4_PROTECTED = /^(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}$/;
 
@@ -1652,10 +1651,16 @@ export function anonymiseSabnzbdWarnings(
     // Longest first, so a host that is a suffix of another does not cut it in two.
     const known = [...aliasMap.values(), ...exactAliasMap.values()].sort((a, b) => b.token.length - a.token.length);
     const protectedBranches = [
+        escape(ANONYMOUS_URL),
+        'https:\\/\\/sabnzbd\\.org\\/[A-Za-z0-9/_-]+',
+        escape('magnet:?xt=urn:btih:__REDACTED__'),
         'news[1-9]\\d*\\.example\\.test(?::\\d+)?',
         '2001:db8(?::[0-9a-f]{0,4})+(?::\\d+)?',
-        '(?:192\\.0\\.2|198\\.51\\.100|203\\.0\\.113)\\.\\d{1,3}'
+        '(?:192\\.0\\.2|198\\.51\\.100|203\\.0\\.113)\\.\\d{1,3}',
+        `(?:^|[?&;#\\s('"/]|&amp;|%(?:25){0,2}(?:3f|26|3b|23|2f|20|09|0a|0d|28|27|22))(?:(?!%(?:25){0,2}(?:3f|26|3b|23|3d|2f|20|09|0a|0d|28|27|22))[^=&?;/#\\s('"])+=${escape(REDACTED)}`,
+        `(?:^|[?&;#\\s('"/]|&amp;|%(?:25){0,2}(?:3f|26|3b|23|2f|20|09|0a|0d|28|27|22))(?:(?!%(?:25){0,2}(?:3f|26|3b|23|3d|2f|20|09|0a|0d|28|27|22))[^=&?;/#\\s('"])+%(?:25){0,2}3d${escape(REDACTED)}`
     ];
+    const protectedRe = new RegExp(`^(?:${protectedBranches.join('|')})$`, 'iu');
     const hostRe =
         known.length === 0
             ? undefined
@@ -1691,14 +1696,15 @@ export function anonymiseSabnzbdWarnings(
             if (cleaned.length >= 3 && !PLACEHOLDER_SERVER.test(cleaned)) rewrittenHosts.add(cleaned);
         };
 
-        // First replace known configured server tokens in a single pass while protecting placeholders.
+        // Scrub URLs and query credentials FIRST so a server named or displayed as e.g. `apikey`
+        // can never rewrite a credential parameter name and hide its secret value.
+        const withoutCreds = redactQueryCredentials(scrubUrls(text, url => BLOCKLIST_SAFE_DOC_URL.test(url)));
+        // Next replace known configured server tokens in a single pass while protecting placeholders and redacted params.
         const withHosts =
             hostRe === undefined
-                ? text
-                : text.replace(hostRe, match => {
-                      if (PLACEHOLDER_WITH_PORT.test(match) || DOC_V6_PROTECTED.test(match) || DOC_V4_PROTECTED.test(match)) {
-                          return match;
-                      }
+                ? withoutCreds
+                : withoutCreds.replace(hostRe, match => {
+                      if (protectedRe.test(match)) return match;
                       const stripped = match.replace(/%(?:25)?[A-Za-z0-9._-]+(?=\]|$)/g, '');
                       const exact = exactAliasMap.get(stripped);
                       if (exact !== undefined) return exact.replacement;
@@ -1806,12 +1812,7 @@ export function anonymiseSabnzbdWarnings(
                 .sort((a, b) => b.length - a.length)
                 .map(host => hostTokenBranch(host));
             const repeatRe = new RegExp([...protectedBranches, ...repeatBranches].join('|'), 'giu');
-            withRepeatedHosts = withServerHosts.replace(repeatRe, match => {
-                if (PLACEHOLDER_WITH_PORT.test(match) || DOC_V6_PROTECTED.test(match) || DOC_V4_PROTECTED.test(match)) {
-                    return match;
-                }
-                return fallback;
-            });
+            withRepeatedHosts = withServerHosts.replace(repeatRe, match => (protectedRe.test(match) ? match : fallback));
         }
         // Replace provider-controlled NNTP response text in brackets (`[481 ...]`) or after colons in any locale,
         // and scrub NNTP article message-ids in any language.
@@ -1830,9 +1831,7 @@ export function anonymiseSabnzbdWarnings(
             )
             .replace(/<[^\s<>@]+@[^\s<>@]+>/g, '<message-id@example.test>')
             .replace(/(for article\s+)[^\s<>@]+@[^\s<>@]+/gi, '$1<message-id@example.test>');
-        const scrubbed = scrubStrayIps(
-            redactQueryCredentials(scrubUrls(withoutProviderText, url => BLOCKLIST_SAFE_DOC_URL.test(url)))
-        );
+        const scrubbed = scrubStrayIps(withoutProviderText);
         // Fail closed when config servers were supplied: never let a configured server host survive scrubbing.
         for (const { pattern } of failClosedChecks) {
             if (pattern.test(scrubbed)) {
