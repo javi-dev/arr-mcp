@@ -1255,6 +1255,8 @@ export type RetagRun = { settled: true; status: string; message?: string } | { s
  */
 export type SentWrite<T> = {
     wait: () => Promise<T>;
+    /** Releases any post-wait read-back guard once the caller finishes its verification read. */
+    release?: () => void;
 };
 
 /**

@@ -1037,6 +1037,7 @@ export class LidarrAdapter
             throw err;
         }
         guard.setCommandId(handle.commandId);
+        let settled = false;
         return {
             wait: async () => {
                 let row: Awaited<ReturnType<typeof awaitArrCommand>>;
@@ -1051,12 +1052,15 @@ export class LidarrAdapter
                         reason: err instanceof Error ? err.message : String(err)
                     };
                 }
-                guard.markSettled();
+                settled = true;
                 return {
                     settled: true,
                     status: row.status,
                     ...(row.message === undefined ? {} : { message: fenceText(row.message, { service: this.id, field: 'message' }) })
                 };
+            },
+            release: () => {
+                if (settled) guard.markSettled();
             }
         };
     }
@@ -1069,7 +1073,11 @@ export class LidarrAdapter
      */
     async retagFiles(id: string, trackFileIds: readonly number[]): Promise<RetagRun> {
         const sent = await this.startRetagFiles(id, trackFileIds);
-        return sent.wait();
+        try {
+            return await sent.wait();
+        } finally {
+            sent.release?.();
+        }
     }
 
     /** An artist has albums, not seasons or episodes. Refused rather than

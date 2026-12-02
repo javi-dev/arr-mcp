@@ -278,27 +278,28 @@ async function sweepUnsettledBackend(scope: object, backend: string, http: Servi
     if (activeSweeps.has(backend)) return;
     activeSweeps.add(backend);
     try {
-        const rows = await fetchCommandList(http);
-        if (rows === undefined) return;
         const table = pendingByScope.get(scope)?.get(backend);
         if (table === undefined) return;
+        // Snapshot candidate entries BEFORE issuing `GET /command` so commands
+        // registered while the GET is in flight are never pruned against an
+        // older server snapshot.
+        const candidates: { key: string; entry: PendingEntry }[] = [];
+        for (const [key, entries] of table.entries()) {
+            for (const entry of entries) {
+                if (entry.state !== 'active') candidates.push({ key, entry });
+            }
+        }
+        if (candidates.length === 0) return;
+
+        const rows = await fetchCommandList(http);
+        if (rows === undefined) return;
         const now = performance.now();
-        for (const [key, entries] of [...table.entries()]) {
-            for (const entry of [...entries]) {
-                if (entry.state === 'active') continue;
-                const probe = probeFromCommandList(rows, entry.kind, entry.itemId, entry.commandName, entry.commandId);
-                if (probe.state === 'active') {
-                    if (entry.state === 'ambiguous_post' && probe.matchedId !== undefined) {
-                        entry.commandId = probe.matchedId;
-                        entry.state = 'unsettled';
-                        entry.graceUntil = undefined;
-                    }
-                    continue;
-                }
-                if (probe.state === 'settled') {
-                    if (entry.state === 'ambiguous_post' && now < (entry.graceUntil ?? 0)) continue;
-                    deleteEntry(scope, backend, key, entry);
-                }
+        for (const { key, entry } of candidates) {
+            if (entry.state === 'active') continue;
+            const probe = probeFromCommandList(rows, entry.kind, entry.itemId, entry.commandName, entry.commandId);
+            if (probe.state === 'settled') {
+                if (entry.state === 'ambiguous_post' && now < (entry.graceUntil ?? 0)) continue;
+                deleteEntry(scope, backend, key, entry);
             }
         }
     } finally {
@@ -385,9 +386,10 @@ export function registerPendingArrCommand(
     };
 }
 
-function pendingActiveError(entry: PendingEntry, serviceLabel?: string): ServiceError {
+function pendingActiveError(entry: PendingEntry, serviceLabel?: string, matchedId?: number): ServiceError {
     const svc = serviceLabel ?? entry.service;
-    const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
+    const shownId = entry.commandId ?? matchedId;
+    const idPart = shownId === undefined ? '' : ` (command ${shownId})`;
     return new ServiceError(
         'UpstreamError',
         svc,
@@ -416,11 +418,10 @@ async function verifyEntriesClear(
     owner: object,
     backend: string,
     key: string,
-    entries: Set<PendingEntry>,
+    list: readonly PendingEntry[],
     serviceLabel?: string,
     prefetchedRows?: readonly RawCommandRow[]
 ): Promise<void> {
-    const list = [...entries];
     for (const entry of list) {
         if (entry.state === 'active') throw pendingActiveError(entry, serviceLabel);
     }
@@ -443,20 +444,18 @@ async function verifyEntriesClear(
                   );
 
         if (probe.state === 'active') {
-            if (entry.state === 'ambiguous_post' && probe.matchedId !== undefined) {
-                // Reconcile the ambiguous POST to the real server-assigned command id.
-                entry.commandId = probe.matchedId;
-                entry.state = 'unsettled';
-                entry.graceUntil = undefined;
-            }
-            throw pendingActiveError(entry, serviceLabel);
+            // Keep `ambiguous_post` entries in `ambiguous_post` with their
+            // grace window intact instead of adopting a potentially older
+            // command id whose early completion could clear the guard while
+            // the delayed POST has yet to enter the server's queue.
+            throw pendingActiveError(entry, serviceLabel, probe.matchedId);
         }
 
         if (probe.state === 'settled') {
             if (entry.state === 'ambiguous_post' && performance.now() < (entry.graceUntil ?? 0)) {
-                // Do not drop an ambiguous POST on an empty `/command` list before the
-                // acceptance grace window has passed: the request may still be reaching
-                // the server's queue.
+                // Do not drop an ambiguous POST before its acceptance grace
+                // window has passed: the request may still be reaching the
+                // server's queue.
                 throw pendingUnknownError(entry, serviceLabel);
             }
             deleteEntry(scope, backend, key, entry);
@@ -464,6 +463,35 @@ async function verifyEntriesClear(
         }
 
         throw pendingUnknownError(entry, serviceLabel);
+    }
+}
+
+async function verifyEntryGroups(
+    scope: object,
+    owner: object,
+    backend: string,
+    groups: readonly { key: string; entries: PendingEntry[] }[],
+    serviceLabel: string
+): Promise<void> {
+    let probeCount = 0;
+    let firstHttp: ServiceHttp | undefined;
+    for (const { entries } of groups) {
+        for (const entry of entries) {
+            if (entry.state === 'active') throw pendingActiveError(entry, serviceLabel);
+            probeCount += 1;
+            firstHttp ??= entry.http;
+        }
+    }
+    if (probeCount === 0) return;
+
+    const batchRows =
+        probeCount > 1 && firstHttp !== undefined
+            ? await fetchCommandList(httpByOwner.get(owner) ?? firstHttp)
+            : undefined;
+
+    for (const { key, entries } of groups) {
+        if (entries.length === 0) continue;
+        await verifyEntriesClear(scope, owner, backend, key, entries, serviceLabel, batchRows);
     }
 }
 
@@ -478,7 +506,39 @@ export async function assertNoPendingArrCommand(owner: object, target: GuardedAr
     const entries = pendingByScope.get(scope)?.get(backend)?.get(key);
     if (entries === undefined || entries.size === 0) return;
 
-    await verifyEntriesClear(scope, owner, backend, key, entries, target.service);
+    await verifyEntriesClear(scope, owner, backend, key, [...entries], target.service);
+}
+
+/**
+ * Refuses a bulk write plan targeting multiple items on one backend while any
+ * of those items has a queued or started arr-mcp command, batching multiple
+ * unsettled live checks into one `GET /command` call.
+ */
+export async function assertNoPendingArrCommands(
+    owner: object,
+    service: string,
+    kind: GuardedArrKind,
+    itemIds: readonly string[]
+): Promise<void> {
+    const scope = guardScopeStorage.getStore() ?? owner;
+    const backend = ownerBackendKey(owner, service);
+    const table = pendingByScope.get(scope)?.get(backend);
+    if (table === undefined || table.size === 0) return;
+
+    const seen = new Set<string>();
+    const groups: { key: string; entries: PendingEntry[] }[] = [];
+    for (const itemId of itemIds) {
+        const key = guardKey(kind, itemId);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const entries = table.get(key);
+        if (entries !== undefined && entries.size > 0) {
+            groups.push({ key, entries: [...entries] });
+        }
+    }
+    if (groups.length === 0) return;
+
+    await verifyEntryGroups(scope, owner, backend, groups, service);
 }
 
 /**
@@ -492,25 +552,11 @@ export async function assertNoPendingArrCommandsForBackend(owner: object, servic
     const table = pendingByScope.get(scope)?.get(backend);
     if (table === undefined || table.size === 0) return;
 
-    const snapshot = [...table.entries()].filter(([, entries]) => entries.size > 0);
-    let probeCount = 0;
-    let firstHttp: ServiceHttp | undefined;
-    for (const [, entries] of snapshot) {
-        for (const entry of entries) {
-            if (entry.state === 'active') throw pendingActiveError(entry, service);
-            probeCount += 1;
-            firstHttp ??= entry.http;
-        }
+    const groups: { key: string; entries: PendingEntry[] }[] = [];
+    for (const [key, entries] of table.entries()) {
+        if (entries.size > 0) groups.push({ key, entries: [...entries] });
     }
-    if (probeCount === 0) return;
+    if (groups.length === 0) return;
 
-    const batchRows =
-        probeCount > 1 && firstHttp !== undefined
-            ? await fetchCommandList(httpByOwner.get(owner) ?? firstHttp)
-            : undefined;
-
-    for (const [key, entries] of snapshot) {
-        if (entries.size === 0) continue;
-        await verifyEntriesClear(scope, owner, backend, key, entries, service, batchRows);
-    }
+    await verifyEntryGroups(scope, owner, backend, groups, service);
 }

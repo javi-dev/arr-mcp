@@ -133,6 +133,8 @@ export type PrepareConfirmContext<Prepared> = {
     };
     /** Builds the standard unspent-token refusal and logs it as denied, for cancellation or wait timeouts before `enter`. */
     unspent: (detail: string, when?: string) => Error;
+    /** Monotonic counter bumped whenever any confirmed write on this backend lane runs `apply`. */
+    writeGeneration: () => number;
 };
 
 /** Internal marker so `handle` does not log a second `denied` row for an unspent refusal. */
@@ -1134,8 +1136,9 @@ export function registerWriteTool<
             } catch (err) {
                 failed(err);
                 throw err;
+            } finally {
+                bumpWriteGeneration(lane);
             }
-            bumpWriteGeneration(lane);
             // The change has been made, so a write let in while `afterWrite`
             // runs must not plan against a snapshot from before it.
             if (spec.afterWrite !== undefined) library.invalidate();
@@ -1264,7 +1267,8 @@ export function registerWriteTool<
                 result = await spec.prepareConfirm(args, adapter, {
                     signal,
                     enter,
-                    unspent: (detail, when) => unspent(rawTarget(args), detail, when)
+                    unspent: (detail, when) => unspent(rawTarget(args), detail, when),
+                    writeGeneration: () => writeGenerations.get(lane) ?? 0
                 });
             } catch (err) {
                 if (enteredReply !== undefined) {

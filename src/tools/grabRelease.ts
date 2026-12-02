@@ -395,7 +395,9 @@ export function registerGrabRelease(
         };
     }
 
-    registerWriteTool<typeof GrabReleaseInput, undefined, Record<string, unknown>, WritePlan | undefined>(server, context, {
+    type PreparedGrab = { plan: WritePlan; verifyExists: boolean };
+
+    registerWriteTool<typeof GrabReleaseInput, undefined, Record<string, unknown>, PreparedGrab | undefined>(server, context, {
         name: 'grab_release',
         title: 'Grab a specific release',
         description:
@@ -427,11 +429,17 @@ export function registerGrabRelease(
 
             const adapter = findAdapter(adapters, args.service, args.instance);
             if (!isArrReleaseService(adapter.type)) {
+                const genBeforeSearch = ctx.writeGeneration();
                 const prepared = await buildGrabPlan(args);
                 if (ctx.signal?.aborted === true) {
                     throw ctx.unspent('the request was cancelled while searching for releases');
                 }
-                return ctx.enter(prepared);
+                const payload: PreparedGrab = { plan: prepared, verifyExists: false };
+                const entered = await ctx.enter(payload, () => {
+                    payload.verifyExists = ctx.writeGeneration() !== genBeforeSearch;
+                    return { ok: true };
+                });
+                return entered!;
             }
 
             const arrType = adapter.type;
@@ -472,7 +480,16 @@ export function registerGrabRelease(
                         const blocked = ambiguityError(initialScope);
                         if (blocked !== undefined) throw blocked;
                     }
-                    let prepared = await buildGrabPlan(args);
+                    let genBeforeSearch = ctx.writeGeneration();
+                    let prepared: WritePlan;
+                    try {
+                        prepared = await buildGrabPlan(args);
+                    } catch (err) {
+                        if (initialScope !== undefined && guard.hasAmbiguousGrab(initialScope)) {
+                            throw ambiguousGrabError();
+                        }
+                        throw err;
+                    }
                     if (ctx.signal?.aborted === true) {
                         throw ctx.unspent('the request was cancelled while searching for releases');
                     }
@@ -509,7 +526,13 @@ export function registerGrabRelease(
                                 // exclusively while still outside the write lane so
                                 // unrelated writes do not wait on indexer sweeps.
                                 guard.markRefreshed();
-                                prepared = await buildGrabPlan(args);
+                                genBeforeSearch = ctx.writeGeneration();
+                                try {
+                                    prepared = await buildGrabPlan(args);
+                                } catch (err) {
+                                    if (guard.hasAmbiguousGrab(scope)) throw ambiguousGrabError();
+                                    throw err;
+                                }
                                 if (ctx.signal?.aborted === true) {
                                     throw ctx.unspent('the request was cancelled while re-verifying the release');
                                 }
@@ -544,7 +567,8 @@ export function registerGrabRelease(
                                 if (blocked !== undefined) throw blocked;
                             }
 
-                            const entered = await ctx.enter(prepared, () => {
+                            const payload: PreparedGrab = { plan: prepared, verifyExists: false };
+                            const entered = await ctx.enter(payload, () => {
                                 const preBlocked = ambiguityError(scope);
                                 if (preBlocked !== undefined) {
                                     return { ok: false, error: preBlocked };
@@ -562,6 +586,11 @@ export function registerGrabRelease(
                                     releaseExclusive();
                                     return { ok: false, retry: true };
                                 }
+                                // Checked inside the write lane: if another confirmed write
+                                // ran on this backend since the latest search started
+                                // (such as `delete_media` removing this item), verify the
+                                // target still exists before posting `/release`.
+                                payload.verifyExists = ctx.writeGeneration() !== genBeforeSearch;
                                 return { ok: true, release: releaseExclusive };
                             });
                             if (entered !== undefined) return entered;
@@ -588,8 +617,15 @@ export function registerGrabRelease(
             });
         },
 
-        plan(args, _adapter, prepared): Promise<WritePlan> {
-            return prepared !== undefined ? Promise.resolve(prepared) : buildGrabPlan(args);
+        async plan(args, _adapter, prepared): Promise<WritePlan> {
+            if (prepared === undefined) return buildGrabPlan(args);
+            if (prepared.verifyExists && args.id !== undefined) {
+                const adapter = findAdapter(adapters, args.service, args.instance);
+                if (hasMediaDetails(adapter)) {
+                    await adapter.getMediaDetails(args.id, { includeEpisodes: false, episodeLimit: 0 });
+                }
+            }
+            return prepared.plan;
         },
 
         // The client already had it: a client that drops structuredContent
@@ -619,6 +655,7 @@ export function registerGrabRelease(
             }
 
             const adapter = findAdapter(adapters, service, instance);
+            const grabStartedAt = performance.now();
             try {
                 await adapter.grabRelease({ guid: chosenGuid, indexerId: chosenIndexer });
             } catch (err) {
@@ -631,7 +668,7 @@ export function registerGrabRelease(
                             ...(typeof plan.args?.episode === 'string' ? { episode: plan.args.episode } : {}),
                             ...(typeof plan.args?.album === 'string' ? { album: plan.args.album } : {})
                         });
-                        recordAmbiguousArrGrab(adapter.backendKey ?? adapter.id, scope);
+                        recordAmbiguousArrGrab(adapter.backendKey ?? adapter.id, scope, grabStartedAt);
                     }
                 }
                 throw err;

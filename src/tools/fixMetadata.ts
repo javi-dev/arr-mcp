@@ -198,11 +198,21 @@ const activeRepairsByScope = new WeakMap<object, Map<string, RepairGuardEntry>>(
 const repairItemKey = (adapter: ServiceAdapter, itemId: string): string =>
     `${adapter.backendKey ?? adapter.id}\0${itemId.trim().toLowerCase()}`;
 
+function pruneExpiredRepairs(table: Map<string, RepairGuardEntry>, now = performance.now()): void {
+    for (const [key, entry] of table) {
+        if (entry.state === 'cooldown' && now >= entry.until) {
+            table.delete(key);
+        }
+    }
+}
+
 function activeRepairsOf(scope: object): Map<string, RepairGuardEntry> {
     let table = activeRepairsByScope.get(scope);
     if (table === undefined) {
         table = new Map();
         activeRepairsByScope.set(scope, table);
+    } else {
+        pruneExpiredRepairs(table);
     }
     return table;
 }
@@ -211,14 +221,8 @@ function readActiveRepair(adapter: ServiceAdapter, itemId: string): RepairGuardE
     const scope = getWriteGuardScope() ?? adapter;
     const table = activeRepairsByScope.get(scope);
     if (table === undefined) return undefined;
-    const key = repairItemKey(adapter, itemId);
-    const entry = table.get(key);
-    if (entry === undefined) return undefined;
-    if (entry.state === 'cooldown' && performance.now() >= entry.until) {
-        table.delete(key);
-        return undefined;
-    }
-    return entry;
+    pruneExpiredRepairs(table);
+    return table.get(repairItemKey(adapter, itemId));
 }
 
 function activeRepairError(adapter: ServiceAdapter, label: string, entry: RepairGuardEntry): ServiceError {
@@ -1179,8 +1183,12 @@ ${note}`;
 
             if (payload.kind === 'book') return payload.result;
             if (payload.kind === 'retag') {
-                const run = await payload.sent.wait();
-                return finishRetag(payload.adapter, payload.bound, run);
+                try {
+                    const run = await payload.sent.wait();
+                    return await finishRetag(payload.adapter, payload.bound, run);
+                } finally {
+                    payload.sent.release?.();
+                }
             }
             if (payload.kind === 'retagDone') {
                 return finishRetag(payload.adapter, payload.bound, payload.run);
@@ -1216,12 +1224,14 @@ ${note}`;
                 const improved = (r: Reading | undefined): boolean =>
                     r !== undefined && r.compared >= before.compared && r.mismatches.length < before.mismatches.length;
                 let after = await readAfter();
+                let lastRead = after;
                 let held = settled && improved(after);
                 let waitedMs = 0;
                 while (!settled && waitedMs < timing.waitMs) {
                     await timing.sleep(timing.pollMs);
                     waitedMs += timing.pollMs;
                     const next = await readAfter();
+                    lastRead = next;
                     held = improved(after) && improved(next) && next?.mismatches.length === after?.mismatches.length;
                     if (next !== undefined) after = next;
                     if (held) break;
@@ -1248,10 +1258,11 @@ ${note}`;
                         : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
 
                 // Keep a bounded cooldown whenever the read-back could not verify
-                // the item finished rebuilding. A short `compared` count shows the
-                // server is still actively rebuilding even when `waitMs` is shorter.
+                // the item finished rebuilding. A failed final poll or a short
+                // `compared` count shows the server is still actively rebuilding
+                // even when `waitMs` is shorter.
                 if (timing.waitMs > 0) {
-                    if (after.compared < before.compared) {
+                    if (lastRead === undefined || after.compared < before.compared) {
                         cooldownMs = Math.max(timing.waitMs, METADATA_REPAIR_TIMEOUT_MS);
                     } else if (!held && !settled) {
                         cooldownMs = timing.waitMs;

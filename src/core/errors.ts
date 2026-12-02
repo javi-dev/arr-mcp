@@ -277,11 +277,13 @@ export function classifyFetchError(err: unknown, service: string, url: string): 
     const e = (err ?? {}) as {
         name?: string;
         code?: string;
+        syscall?: string;
         message?: string;
-        cause?: { code?: string; message?: string };
+        cause?: { code?: string; syscall?: string; message?: string };
     };
     // undici wraps the OS-level failure one level down as `cause`.
     const code = e.code ?? e.cause?.code;
+    const syscall = e.syscall ?? e.cause?.syscall;
     const host = safeHost(url);
 
     if (e.name === 'AbortError' || e.name === 'TimeoutError') {
@@ -331,10 +333,12 @@ export function classifyFetchError(err: unknown, service: string, url: string): 
         // Deliberately Unreachable rather than Timeout: Timeout makes reads
         // retry once, and a connect that timed out against a dead address will
         // simply time out again, doubling the wait for no new information.
+        // Only connect-phase ETIMEDOUT is guaranteed preflight; an OS read/write
+        // ETIMEDOUT on an established socket leaves request state ambiguous.
         return new ServiceError('Unreachable', service, `connection to ${host} timed out`, {
             remedy: 'Nothing answered at that address. Check the IP and port, and that a firewall is not dropping the packets.',
             cause: err,
-            preflight: true
+            ...(syscall === 'connect' ? { preflight: true } : {})
         });
     }
 

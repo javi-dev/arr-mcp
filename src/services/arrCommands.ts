@@ -37,17 +37,18 @@ export async function postArrCommand(
     service: string,
     body: Record<string, unknown> & { name: string }
 ): Promise<CommandHandle> {
-    const queued = await http.post<RawCommand>(`${http.apiRoot}/command`, body);
+    const raw = await http.post<RawCommand | null | undefined>(`${http.apiRoot}/command`, body);
+    const queued = raw !== null && typeof raw === 'object' ? raw : undefined;
     // Left out rather than handed back as 0, which would tell the model to
-    // follow a command nothing will ever list. The command is queued all the
-    // same, so it is not an error; a caller that has to wait on it gets one
-    // from `awaitArrCommand`.
-    const id = Number.isInteger(queued.id) && (queued.id ?? 0) > 0 ? (queued.id as number) : undefined;
+    // follow a command nothing will ever list. A `2xx` response carrying `null`
+    // or a non-object also routes through the missing-id path so callers retain
+    // their ambiguous-POST guard instead of throwing a plain TypeError.
+    const id = queued !== undefined && Number.isInteger(queued.id) && (queued.id ?? 0) > 0 ? (queued.id as number) : undefined;
     return {
         service,
         ...(id === undefined ? {} : { commandId: id }),
-        name: queued.name ?? body.name,
-        ...(typeof queued.status === 'string' ? { status: queued.status } : {})
+        name: typeof queued?.name === 'string' && queued.name !== '' ? queued.name : body.name,
+        ...(typeof queued?.status === 'string' ? { status: queued.status } : {})
     };
 }
 

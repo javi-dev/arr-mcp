@@ -602,23 +602,28 @@ describe('#30: Lidarr RetagFiles releases write lane while blocking a second ret
         expect(cleared.structuredContent.noop).toBe(true);
     });
 
-    it('guards an unsettled RetagFiles with no commandId via live /command listing until no matching command is active', async () => {
+    it('guards an unsettled RetagFiles with no commandId via live /command listing until grace passes and no matching command is active', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         const h = lidarrHarness({ omitCommandId: true });
         const preview = await h.call('fix_metadata', { id: 'lidarr:101' });
         const unsettled = await h.call('fix_metadata', { id: 'lidarr:101', confirm: preview.structuredContent.confirm_token });
         expect(unsettled.structuredContent.result).toMatchObject({ verified: false, status: 'unknown' });
 
-        // Live /command still lists RetagFiles queued for artist 101 -> reconciles to command 99 and refuses.
+        // Live /command still lists RetagFiles queued for artist 101 -> refuses naming command 99.
         await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/RetagFiles command \(command 99\) queued or running for artist 101/);
 
-        // Live /command/99 fails -> fail closed.
+        // Live /command fails -> fail closed.
         h.setCommandListFail(true);
         await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
         h.setCommandListFail(false);
 
-        // Live /command/99 shows RetagFiles completed -> guard clears.
+        // Even if command 99 completes during the grace window, the id-less ambiguous POST guard stays up until grace expires.
         h.setCommandList([{ id: 99, name: 'RetagFiles', status: 'completed', body: { artistId: 101 } }]);
         h.setRetag101Done(true);
+        await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
+
+        // Once grace expires and no matching command is active or unknown, guard clears.
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
         const cleared = await h.call('fix_metadata', { id: 'lidarr:101' });
         expect(cleared.structuredContent.noop).toBe(true);
     });
@@ -1528,7 +1533,8 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         await retagRun;
 
         // Now test ambiguous POST drop (network error with no HTTP status):
-        // registers an unsettled RetagFiles guard that probes /command.
+        // registers an ambiguous_post RetagFiles guard that probes /command and holds grace.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         retagPostMode = 'drop';
         commandList = [{ id: 89, name: 'RetagFiles', status: 'started', body: { artistId: 101 } }];
         const pDrop = await call('fix_metadata', { id: 'lidarr:101' });
@@ -1537,8 +1543,10 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         // While /command reports RetagFiles started for artist 101, conflicting writes are refused.
         await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/RetagFiles command/);
 
-        // Once /command reports it completed, the unsettled guard clears.
+        // Even once command 89 completes, the guard stays up until the ambiguous-POST grace window passes.
         commandList = [{ id: 89, name: 'RetagFiles', status: 'completed', body: { artistId: 101 } }];
+        await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/could not confirm/);
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
         const afterClear = await call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false });
         expect(afterClear.structuredContent.confirm_token).toBeDefined();
     });
@@ -2055,11 +2063,9 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         expect(doneA.structuredContent.applied).toBe(true);
     });
 
-    it('retains an ambiguous POST guard across an initially empty /command list, reconciles when queued, rejects unknown statuses, and clears after grace or completion', async () => {
+    it('retains an ambiguous POST guard across empty /command, does not adopt an older command id to drop grace, rejects unknown statuses, and clears after grace and completion', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
-        let postShouldFail = true;
         let commandList: Record<string, unknown>[] = [];
-        let command90Status = 'retrying';
 
         const impl = (async (input: string | URL | Request, init?: RequestInit) => {
             const url = new URL(input instanceof Request ? input.url : String(input));
@@ -2071,14 +2077,10 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
             if (url.pathname === '/api/v1/retag') return jsonResponse(RETAG_FIXTURE);
             if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
             if (url.pathname === '/api/v1/command' && method === 'POST') {
-                if (postShouldFail) return jsonResponse({ message: 'gateway timeout' }, 504);
-                return jsonResponse({ id: 92, name: 'RetagFiles', status: 'queued' });
+                return jsonResponse({ message: 'gateway timeout' }, 504);
             }
             if (url.pathname === '/api/v1/command' && method === 'GET') {
                 return jsonResponse(commandList);
-            }
-            if (url.pathname === '/api/v1/command/90') {
-                return jsonResponse({ id: 90, name: 'RetagFiles', status: command90Status });
             }
             return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
         }) as unknown as typeof fetch;
@@ -2098,28 +2100,24 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         commandList = [];
         await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/could not confirm whether it has finished/);
 
-        // 3. Second /command probe sees command 90 queued -> reconciles to command 90!
+        // 3. Second /command probe sees an older command 90 queued -> refuses naming command 90 WITHOUT dropping grace!
         commandList = [{ id: 90, name: 'RetagFiles', status: 'queued', body: { artistId: 101 } }];
         await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/RetagFiles command \(command 90\)/);
 
-        // 4. Unrecognized status ('retrying') on /command/90 MUST NOT clear the guard!
-        command90Status = 'retrying';
+        // 4. Older command 90 completes 5s later (still inside 30s grace!) -> guard MUST NOT clear early!
+        await vi.advanceTimersByTimeAsync(5_000);
+        commandList = [{ id: 90, name: 'RetagFiles', status: 'completed', body: { artistId: 101 } }];
         await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/could not confirm whether it has finished/);
 
-        // 5. Explicit terminal status ('completed') clears the reconciled guard!
-        command90Status = 'completed';
+        // 5. After grace elapses, a delayed command 91 in unrecognized status ('retrying') STILL refuses!
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS);
+        commandList = [{ id: 91, name: 'RetagFiles', status: 'retrying', body: { artistId: 101 } }];
+        await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/could not confirm whether it has finished/);
+
+        // 6. Explicit terminal status ('completed') after grace clears the guard!
+        commandList = [{ id: 91, name: 'RetagFiles', status: 'completed', body: { artistId: 101 } }];
         const cleared = await call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false });
         expect(cleared.structuredContent.confirm_token).toBeDefined();
-
-        // 6. Another ambiguous POST with /command staying [] clears only after AMBIGUOUS_POST_GRACE_MS elapses.
-        commandList = [];
-        const p2 = await call('fix_metadata', { id: 'lidarr:101' });
-        await expect(call('fix_metadata', { id: 'lidarr:101', confirm: p2.structuredContent.confirm_token })).rejects.toThrow();
-        await expect(call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false })).rejects.toThrow(/could not confirm/);
-        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
-        postShouldFail = false;
-        const afterGrace = await call('set_monitoring', { service: 'lidarr', level: 'album', id: '501', monitored: false });
-        expect(afterGrace.structuredContent.confirm_token).toBeDefined();
     });
 
     it('treats 504 gateway timeout and mid-flight abort as ambiguous search failures while preflight ECONNREFUSED does not block grabs', async () => {
@@ -2546,7 +2544,7 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
     it('blocks other-scope release searches and grabs after an ambiguous grab POST until its window clears, while ETIMEDOUT does not arm search ambiguity', async () => {
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         let grabMode: 'gateway504' | 'ok' = 'gateway504';
-        let movie2Mode: 'ok' | 'etimedout' = 'etimedout';
+        let movie2Mode: 'ok' | 'connect_etimedout' | 'read_etimedout' = 'connect_etimedout';
         let movie2Searches = 0;
         let grabPosts = 0;
         const releaseRow = [
@@ -2562,9 +2560,14 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
                 const movieId = url.searchParams.get('movieId');
                 if (movieId === '2') {
                     movie2Searches += 1;
-                    if (movie2Mode === 'etimedout') {
+                    if (movie2Mode === 'connect_etimedout') {
                         const err = new TypeError('fetch failed');
-                        (err as { cause?: unknown }).cause = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+                        (err as { cause?: unknown }).cause = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT', syscall: 'connect' });
+                        throw err;
+                    }
+                    if (movie2Mode === 'read_etimedout') {
+                        const err = new TypeError('fetch failed');
+                        (err as { cause?: unknown }).cause = Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT', syscall: 'read' });
                         throw err;
                     }
                 }
@@ -2585,12 +2588,12 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         registerGetReleases(server, [radarr]);
         registerGrabRelease(server, ctx, [radarr]);
 
-        // 1. ETIMEDOUT on movie 2 search is preflight and MUST NOT block movie 1's grab!
+        // 1. Connect-phase ETIMEDOUT (`syscall: 'connect'`) on movie 2 is preflight and MUST NOT block movie 1's grab!
         await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow();
         movie2Mode = 'ok';
         const p1 = await call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3 });
 
-        // 2. Movie 1's grab POST hits 504 (ambiguous): movie 2's get_releases AND grab_release MUST be refused without hitting /release!
+        // 2. Movie 1's grab POST hits 504 (ambiguous): movie 2's get_releases MUST be refused for the full 240s window!
         const beforeSearches = movie2Searches;
         await expect(
             call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3, confirm: p1.structuredContent.confirm_token })
@@ -2600,17 +2603,30 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow(/release grab on radarr ended without a definitive response/);
         expect(movie2Searches).toBe(beforeSearches);
 
+        // Even past 125s, the 240s grab window still blocks other-scope searches.
+        await vi.advanceTimersByTimeAsync(RELEASE_SEARCH_TIMEOUT_MS + 5_000);
+        await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow(/release grab on radarr ended without a definitive response/);
+        expect(movie2Searches).toBe(beforeSearches);
+
         // Same-scope search (movie 1) is still allowed during movie 1's own grab window.
         const sameScope = await call('get_releases', { service: 'radarr', id: '1' });
         expect(sameScope).toBeDefined();
 
-        // Once the grab ambiguity window expires, movie 2 searches and grabs work normally.
-        await vi.advanceTimersByTimeAsync(RELEASE_SEARCH_TIMEOUT_MS + 1_000);
+        // Once the full 240s grab ambiguity window expires, movie 2 searches and grabs work normally.
+        await vi.advanceTimersByTimeAsync(RELEASE_SEARCH_TIMEOUT_MS);
         grabMode = 'ok';
         const p2 = await call('grab_release', { service: 'radarr', id: '2', guid: 'ambig-grab-guid', indexer_id: 3 });
         const g2 = await call('grab_release', { service: 'radarr', id: '2', guid: 'ambig-grab-guid', indexer_id: 3, confirm: p2.structuredContent.confirm_token });
         expect(g2.structuredContent.applied).toBe(true);
         expect(movie2Searches).toBeGreaterThan(beforeSearches);
+
+        // 3. Post-connect ETIMEDOUT (`syscall: 'read'`) DOES arm search ambiguity and refuses movie 1 grab unspent!
+        const p1b = await call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3 });
+        movie2Mode = 'read_etimedout';
+        await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow();
+        await expect(
+            call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3, confirm: p1b.structuredContent.confirm_token })
+        ).rejects.toThrow(/ended without a definitive response/);
     });
 
     it('preserves status and preflight across PlexAdapter #step so 504 holds 120s cooldown while ECONNREFUSED clears immediately', async () => {
@@ -2792,7 +2808,7 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         await runRetag;
     });
 
-    it('reads rotated rename caughtInWindow right after format restoration so imports during pass 2 are not attributed to the temporary window', async () => {
+    it('catches rotated rename imports named with the temporary marker whose history row arrives during pass 2', async () => {
         const pass2Gate = gate();
         let manualImportApplied = false;
         let formatRestored = false;
@@ -2886,13 +2902,14 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         });
 
         await vi.waitFor(() => expect(pass2Posted).toBe(true));
-        // An import arriving during pass 2 (after format restoration) should NOT appear in caughtInWindow!
+        // An import that picked up the temporary format before restore and recorded its history row during pass 2 is reported.
         historyRecords.push({ id: 99, data: { importedPath: `/media/Other Show/S01E01${RENAME_MARKER}.mkv` } });
         pass2Gate.open();
 
         const res = await remapRun;
         expect(res.structuredContent.applied).toBe(true);
-        expect((res.structuredContent.result as { caughtInWindow?: string[] }).caughtInWindow).toBeUndefined();
+        expect(res.content[0]?.text).toContain('while the temporary naming format was live');
+        expect(res.content[0]?.text).toContain(RENAME_MARKER.trim());
     });
 
     it('batches multiple unsettled ManualImport command checks into a single GET /command call during backend-wide remap checks', async () => {
@@ -2974,5 +2991,295 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         expect(remapPreview.structuredContent.confirm_token).toBeDefined();
         expect(commandListGets).toBe(1);
         expect(perIdCommandGets).toBe(0);
+    });
+
+    it('refuses grab_release without posting /release when delete_media removes the same movie during the pre-lane search', async () => {
+        const searchGate = gate();
+        let confirmSearchStarted = false;
+        let movieDeleted = false;
+        let grabPosts = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v3/movie/1' && method === 'GET') {
+                if (movieDeleted) return jsonResponse({ message: 'NotFound' }, 404);
+                return jsonResponse({ id: 1, title: 'Film 1', year: 2020, hasFile: false, sizeOnDisk: 0, path: '/media/Film 1' });
+            }
+            if (url.pathname === '/api/v3/movie/1' && method === 'DELETE') {
+                movieDeleted = true;
+                return new Response('', { status: 200 });
+            }
+            if (url.pathname === '/api/v3/tag') return jsonResponse([]);
+            if (url.pathname === '/api/v3/release' && method === 'GET') {
+                if (confirmSearchStarted) await searchGate.opened;
+                return jsonResponse([
+                    { guid: 'del-race-guid', indexerId: 3, indexer: 'Indexer 1', title: 'Film.1.1080p', protocol: 'usenet', rejected: false, rejections: [] }
+                ]);
+            }
+            if (url.pathname === '/api/v3/release' && method === 'POST') {
+                grabPosts += 1;
+                return jsonResponse({});
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(7888);
+        const radarr = new RadarrAdapter(cfg, impl);
+        const ctx = writeContext({ radarr: cfg });
+        const { server, call } = fakeServer();
+        registerGrabRelease(server, ctx, [radarr]);
+        registerDeleteMedia(server, ctx, [radarr]);
+
+        const pGrab = await call('grab_release', { service: 'radarr', id: '1', guid: 'del-race-guid', indexer_id: 3 });
+        const pDel = await call('delete_media', { service: 'radarr', id: '1', delete_files: false });
+
+        // Hold grab_release's confirm re-search outside the write lane while delete_media removes movie 1.
+        confirmSearchStarted = true;
+        const grabRun = call('grab_release', {
+            service: 'radarr',
+            id: '1',
+            guid: 'del-race-guid',
+            indexer_id: 3,
+            confirm: pGrab.structuredContent.confirm_token
+        });
+        await flush();
+
+        const delRes = await call('delete_media', { service: 'radarr', id: '1', delete_files: false, confirm: pDel.structuredContent.confirm_token });
+        expect(delRes.structuredContent.applied).toBe(true);
+        expect(movieDeleted).toBe(true);
+
+        // Once grab_release enters the write lane, it detects the write generation bump, checks movie 1, gets 404, and NEVER posts /release!
+        searchGate.open();
+        await expect(grabRun).rejects.toThrow(ServiceError);
+        expect(grabPosts).toBe(0);
+    });
+
+    it('routes HTTP 201 JSON null command responses through the missing-id ambiguous_post grace path', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v1/artist/101') return jsonResponse({ id: 101, artistName: 'Artist One', monitored: true });
+            if (url.pathname === '/api/v1/retag') return jsonResponse(RETAG_FIXTURE);
+            if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
+            if (url.pathname === '/api/v1/command' && method === 'POST') {
+                return new Response('null', { status: 201, headers: { 'content-type': 'application/json' } });
+            }
+            if (url.pathname === '/api/v1/command' && method === 'GET') return jsonResponse([]);
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8693);
+        const lidarr = new LidarrAdapter(cfg, impl);
+        const ctx = writeContext({ lidarr: cfg });
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, {}, ctx.library, undefined, undefined, [lidarr]);
+
+        const p1 = await call('fix_metadata', { id: 'lidarr:101' });
+        const res = await call('fix_metadata', { id: 'lidarr:101', confirm: p1.structuredContent.confirm_token });
+        expect(res.structuredContent.result).toMatchObject({ verified: false, status: 'unknown' });
+
+        // Guard MUST stay up during AMBIGUOUS_POST_GRACE_MS even when /command returns [].
+        await expect(call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
+        const p2 = await call('fix_metadata', { id: 'lidarr:101' });
+        expect(p2.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('holds the Lidarr artist guard through finishRetag verification read so delete_media cannot land before previewRetag', async () => {
+        const verifyReadGate = gate();
+        let retagReadCount = 0;
+        let artistDeleted = false;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v1/artist/101' && method === 'GET') {
+                return jsonResponse({ id: 101, artistName: 'Artist One', monitored: true, statistics: { sizeOnDisk: 0 } });
+            }
+            if (url.pathname === '/api/v1/artist/101' && method === 'DELETE') {
+                artistDeleted = true;
+                return new Response('', { status: 200 });
+            }
+            if (url.pathname === '/api/v1/retag') {
+                retagReadCount += 1;
+                if (retagReadCount >= 3) {
+                    // Verification read inside finishRetag (after RetagFiles completed).
+                    await verifyReadGate.opened;
+                    return jsonResponse([]);
+                }
+                return jsonResponse(RETAG_FIXTURE);
+            }
+            if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
+            if (url.pathname === '/api/v1/command' && method === 'POST') {
+                return jsonResponse({ id: 93, name: 'RetagFiles', status: 'queued' });
+            }
+            if (url.pathname === '/api/v1/command/93') {
+                return jsonResponse({ id: 93, name: 'RetagFiles', status: 'completed' });
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8694);
+        const lidarr = new LidarrAdapter(cfg, impl);
+        const ctx = writeContext({ lidarr: cfg });
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, {}, ctx.library, undefined, undefined, [lidarr]);
+        registerDeleteMedia(server, ctx, [lidarr]);
+
+        const pRetag = await call('fix_metadata', { id: 'lidarr:101' });
+        const runRetag = call('fix_metadata', { id: 'lidarr:101', confirm: pRetag.structuredContent.confirm_token });
+        await vi.waitFor(() => expect(retagReadCount).toBe(3));
+
+        // While finishRetag is paused in previewRetag, delete_media on artist 101 MUST still be refused!
+        await expect(call('delete_media', { service: 'lidarr', id: '101', delete_files: false })).rejects.toThrow(/RetagFiles command \(command 93\)/);
+        expect(artistDeleted).toBe(false);
+
+        verifyReadGate.open();
+        const done = await runRetag;
+        expect(done.structuredContent.result).toMatchObject({ verified: true });
+
+        // Once finishRetag finishes, the guard is released.
+        const pDel = await call('delete_media', { service: 'lidarr', id: '101', delete_files: false });
+        expect(pDel.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('keeps the full 120s metadata repair cooldown when an initial read succeeds but the final read-back poll fails with 503', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        let allLeavesCalls = 0;
+        let failRebuildingPolls = true;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/library/metadata/10/allLeaves') {
+                allLeavesCalls += 1;
+                // Call 1: preview; Call 2: confirm plan; Call 3: before; Call 4: initial readAfter succeeds; Calls 5+: 503 while rebuilding!
+                if (failRebuildingPolls && allLeavesCalls >= 5) {
+                    return jsonResponse({ message: 'rebuilding' }, 503);
+                }
+                return jsonResponse({
+                    MediaContainer: {
+                        Metadata: [
+                            { type: 'episode', ratingKey: '101', title: 'Wrong', parentIndex: 1, index: 1, Media: [{ Part: [{ file: '/media/Show 1/S01E02.mkv' }] }] }
+                        ]
+                    }
+                });
+            }
+            if (url.pathname === '/library/metadata/10/refresh' && method === 'PUT') return new Response('', { status: 200 });
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const plexCfg = {
+            url: 'http://192.0.2.49:32400',
+            token: 't',
+            timeout_ms: 10_000,
+            allow_metadata_repair: true,
+            permissions: { safe_write: true, destructive: true }
+        } as unknown as AnyServiceConfig;
+        const plex = new PlexAdapter(plexCfg as never, impl);
+        const merged = [
+            { kind: 'series', title: 'Show 1', ids: {}, media_servers: { plex: { itemId: '10' } }, playback: { service: 'plex', itemId: '10' } }
+        ];
+        const loader = {
+            load: async () => ({ index: { all: () => merged, search: () => merged }, degraded: [] }),
+            invalidate: vi.fn()
+        } as unknown as LibraryLoader;
+        const ctx: WriteContext = {
+            permissions: permissionSourceFrom(instancesOf({ plex: plexCfg })),
+            confirm: new ConfirmTokens(),
+            audit: WriteAudit.ephemeral(),
+            library: loader
+        };
+        const identity = { resolve: async () => ({ id: '1', name: 'user1' }) } as unknown as IdentityResolver;
+        const timing: RepairTiming = { pollMs: 5_000, waitMs: 10_000, sleep: ms => new Promise(r => setTimeout(r, ms)) };
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, { primary: { adapter: plex, identity } }, loader, timing);
+
+        const p1 = await call('fix_metadata', { id: 'plex:10' });
+        const run1 = call('fix_metadata', { id: 'plex:10', confirm: p1.structuredContent.confirm_token });
+        await vi.advanceTimersByTimeAsync(11_000);
+        const res1 = await run1;
+        expect(res1.structuredContent.result).toMatchObject({ verified: false });
+
+        // Past waitMs (10s) and past 30s, the full 120s cooldown MUST still refuse because the final poll failed!
+        await vi.advanceTimersByTimeAsync(35_000);
+        await expect(call('fix_metadata', { id: 'plex:10' })).rejects.toThrow(/recently started a fix_metadata repair/);
+
+        // Once full 120s cooldown passes, preview succeeds again.
+        failRebuildingPolls = false;
+        await vi.advanceTimersByTimeAsync(METADATA_REPAIR_TIMEOUT_MS);
+        const p2 = await call('fix_metadata', { id: 'plex:10' });
+        expect(p2.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('snapshots entries before the background unsettled-command sweep GET so newer queued commands are never pruned', async () => {
+        const sweepGate = gate();
+        let sweepGetStarted = false;
+        let nextCmdId = 300;
+        let newestSeriesId = 0;
+        let newestCmdId = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+            if (url.pathname === '/api/v3/manualimport' && method === 'GET') {
+                const dl = url.searchParams.get('downloadId') ?? 'dl-1';
+                const seriesId = Number(dl.replace('dl-', ''));
+                return jsonResponse([
+                    { path: `/media/downloads/${dl}/ep.mkv`, name: 'ep.mkv', series: { id: seriesId }, seasonNumber: 1, episodes: [{ id: seriesId * 10 }], quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }], rejections: [] }
+                ]);
+            }
+            if (url.pathname === '/api/v3/command' && method === 'POST' && body?.name === 'ManualImport') {
+                const id = nextCmdId++;
+                return jsonResponse({ id, name: 'ManualImport', status: 'queued' });
+            }
+            if (url.pathname === '/api/v3/command' && method === 'GET') {
+                sweepGetStarted = true;
+                await sweepGate.opened;
+                // Stale snapshot taken before newestCmdId was queued: returns empty!
+                return jsonResponse([]);
+            }
+            if (url.pathname === `/api/v3/command/${newestCmdId}` && method === 'GET') {
+                return jsonResponse({ id: newestCmdId, name: 'ManualImport', status: 'started' });
+            }
+            if (url.pathname === `/api/v3/series/${newestSeriesId}`) {
+                return jsonResponse({ id: newestSeriesId, title: `Show ${newestSeriesId}`, seriesType: 'standard', monitored: true });
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8997);
+        const sonarr = new SonarrAdapter(cfg, impl);
+        const ctx = writeContext({ sonarr: cfg });
+        const { server, call } = fakeServer();
+        registerImportDownload(server, ctx, [sonarr]);
+        registerDeleteMedia(server, ctx, [sonarr]);
+
+        // Register 65 unsettled ManualImport commands to trigger the background sweep (> 64 threshold).
+        for (let i = 1; i <= 65; i += 1) {
+            const download_id = `dl-${i}`;
+            const p = await call('import_download', { service: 'sonarr', action: 'import', download_id });
+            await call('import_download', { service: 'sonarr', action: 'import', download_id, confirm: p.structuredContent.confirm_token });
+        }
+        await vi.waitFor(() => expect(sweepGetStarted).toBe(true));
+
+        // While the sweep's GET /command is still in flight, queue a 66th ManualImport for series 66.
+        newestSeriesId = 66;
+        newestCmdId = nextCmdId;
+        const p66 = await call('import_download', { service: 'sonarr', action: 'import', download_id: 'dl-66' });
+        await call('import_download', { service: 'sonarr', action: 'import', download_id: 'dl-66', confirm: p66.structuredContent.confirm_token });
+
+        // Complete the stale sweep response ([]). Series 66's guard MUST NOT be pruned!
+        sweepGate.open();
+        await flush();
+        await flush();
+
+        await expect(call('delete_media', { service: 'sonarr', id: '66', delete_files: false })).rejects.toThrow(
+            new RegExp(`ManualImport command \\(command ${newestCmdId}\\)`)
+        );
     });
 });

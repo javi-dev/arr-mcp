@@ -1,5 +1,5 @@
 import { ServiceError } from '../core/errors.ts';
-import { assertNoPendingArrCommand } from '../services/arrCommandGuard.ts';
+import { assertNoPendingArrCommands } from '../services/arrCommandGuard.ts';
 import type { ArtistMonitorCapable, ArtistMonitorNewItems, ArtistMonitorPolicy, ServiceAdapter } from '../services/types.ts';
 import { instancesOfType } from './resolveInstance.ts';
 import type { WritePlan } from './write.ts';
@@ -115,9 +115,12 @@ export async function planArtistPolicy(
     // and Lidarr saves every submitted artist regardless of whether its policy
     // changed, so guard every target whenever the write is not a no-op.
     if (already.length < targets.length) {
-        for (const p of targets) {
-            await assertNoPendingArrCommand(adapter, { service: adapter.id, kind: 'artist', itemId: p.artistId });
-        }
+        await assertNoPendingArrCommands(
+            adapter,
+            adapter.id,
+            'artist',
+            targets.map(p => p.artistId)
+        );
     }
 
     const scope = artists === undefined ? `all ${targets.length} artists` : `${targets.length} artist(s)`;

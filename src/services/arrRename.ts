@@ -368,11 +368,6 @@ export async function startRenameThroughTemporaryFormat(
         await restoreFormat(http, service, key, format);
     }
 
-    // Read imports that landed while the temporary format was live right after
-    // restoring the format, before releasing the lane for pass 2, so unrelated
-    // imports during pass 2 cannot be attributed to the temporary format window.
-    const caughtInWindow = await importsDuring(http, service, importedBefore);
-
     // Second pass under the real format: every destination is free now,
     // because the first pass moved every one of these files off it. The
     // command is pre-registered before POST so conflicting same-series writes
@@ -424,7 +419,7 @@ export async function startRenameThroughTemporaryFormat(
                     });
                 }
 
-                return { renamed, caughtInWindow };
+                return { renamed, caughtInWindow: await importsDuring(http, service, importedBefore) };
             } finally {
                 guard.markSettled();
             }

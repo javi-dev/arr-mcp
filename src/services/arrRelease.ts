@@ -163,9 +163,9 @@ function ambiguousGrabBlocksSearchError(service: string): ServiceError {
  * delayed POST may still read the *arr's release cache, searches for other
  * scopes are refused so they cannot overwrite the cached release target.
  */
-export function recordAmbiguousArrGrab(cacheKey: string, scope: string): void {
+export function recordAmbiguousArrGrab(cacheKey: string, scope: string, startedAt = performance.now()): void {
     const state = getReleaseCache(cacheKey);
-    const until = performance.now() + RELEASE_SEARCH_TIMEOUT_MS;
+    const until = Math.max(startedAt + AMBIGUOUS_SEARCH_COOLDOWN_MS, performance.now() + RELEASE_SEARCH_TIMEOUT_MS);
     const prev = state.ambiguousGrabUntil.get(scope) ?? 0;
     if (until > prev) state.ambiguousGrabUntil.set(scope, until);
 }
