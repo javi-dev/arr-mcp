@@ -331,13 +331,18 @@ block only the writes that would race with them:
   and `get_releases` on other items do not stall on each other, and the lane
   holds exclusive release-cache access only across token verification and the
   grab POST. If a search for another item ended with an ambiguous transport
-  failure after being sent (such as a client timeout, mid-flight abort, socket
-  drop, or gateway `502`/`504`, where the server may still be executing it),
-  grabs for other items refuse immediately without spending their token until
-  that search window clears. Preflight failures where nothing reached the
-  server (circuit breaker open, DNS failure, connection refused) do not open
-  an ambiguity window. Magnet grabs have no search and stay inside the torrent
-  client's write lane so duplicate checks stay serialised.
+  failure after being sent (such as a client timeout, mid-flight cancellation
+  of `get_releases` or `grab_release`, socket drop, unreadable `2xx` body, or
+  gateway `502`/`504`, where the server may still be executing it), grabs for
+  other items refuse immediately without spending their token until that search
+  window clears. Likewise, if a `POST /release` grab ends with an ambiguous
+  transport failure while the server may still be reading its release cache,
+  release searches and grabs for other items are refused until that grab window
+  clears. Preflight failures where nothing reached the server (circuit breaker
+  open, DNS failure, connection refused, connect timeout) do not open an
+  ambiguity window. Magnet grabs have no search and stay inside the torrent
+  client's backend-keyed write lane so duplicate checks stay serialised across
+  aliases too.
 - **`fix_metadata` read-backs on Jellyfin, Emby and Plex.** Once the identify
   or match and refresh call returns, the lane is released for the read-back
   wait (up to about 30 seconds of polling pauses). A per-item guard refuses

@@ -236,11 +236,11 @@ export async function awaitArrCommand(
     sleep: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms))
 ): Promise<{ status: string; result?: string; message?: string }> {
     if (commandId === undefined || !Number.isInteger(commandId) || commandId <= 0) throw noCommandId(service);
-    const deadline = Date.now() + COMMAND_WAIT_MS;
+    const deadline = performance.now() + COMMAND_WAIT_MS;
 
     for (;;) {
         const row = await http.get<RawCommandDetail>(`${http.apiRoot}/command/${commandId}`);
-        const status = (row.status ?? 'unknown').toLowerCase();
+        const status = (row.status ?? 'unknown').trim().toLowerCase();
         if (SETTLED_COMMAND_STATUSES.has(status)) {
             return {
                 status,
@@ -249,7 +249,7 @@ export async function awaitArrCommand(
             };
         }
 
-        if (Date.now() >= deadline) {
+        if (performance.now() >= deadline) {
             throw new ServiceError(
                 'Timeout',
                 service,

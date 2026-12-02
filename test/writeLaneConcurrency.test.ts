@@ -486,6 +486,12 @@ describe('#30: Lidarr RetagFiles releases write lane while blocking a second ret
             if (url.pathname === '/api/v1/command/42') {
                 return jsonResponse({ id: 42, name: 'RetagFiles', status: 'completed' });
             }
+            if (url.pathname.startsWith('/api/v1/command/') && method === 'GET') {
+                if (commandListFail) return jsonResponse({ message: 'unavailable' }, 500);
+                const id = Number(url.pathname.slice('/api/v1/command/'.length));
+                const match = (commandList as { id?: number }[]).find(c => c.id === id);
+                if (match !== undefined) return jsonResponse(match);
+            }
             return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
         }) as unknown as typeof fetch;
 
@@ -565,7 +571,7 @@ describe('#30: Lidarr RetagFiles releases write lane while blocking a second ret
     });
 
     it('keeps blocking a second retag after a polling timeout while Lidarr still reports queued/started, then clears once settled', async () => {
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         const h = lidarrHarness();
         h.retag101Gate.open();
 
@@ -602,15 +608,15 @@ describe('#30: Lidarr RetagFiles releases write lane while blocking a second ret
         const unsettled = await h.call('fix_metadata', { id: 'lidarr:101', confirm: preview.structuredContent.confirm_token });
         expect(unsettled.structuredContent.result).toMatchObject({ verified: false, status: 'unknown' });
 
-        // Live /command still lists RetagFiles queued for artist 101 -> refused.
-        await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/RetagFiles command queued or running for artist 101/);
+        // Live /command still lists RetagFiles queued for artist 101 -> reconciles to command 99 and refuses.
+        await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/RetagFiles command \(command 99\) queued or running for artist 101/);
 
-        // Live /command fails -> fail closed.
+        // Live /command/99 fails -> fail closed.
         h.setCommandListFail(true);
         await expect(h.call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
         h.setCommandListFail(false);
 
-        // Live /command shows RetagFiles completed -> guard clears.
+        // Live /command/99 shows RetagFiles completed -> guard clears.
         h.setCommandList([{ id: 99, name: 'RetagFiles', status: 'completed', body: { artistId: 101 } }]);
         h.setRetag101Done(true);
         const cleared = await h.call('fix_metadata', { id: 'lidarr:101' });
@@ -1490,6 +1496,11 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
             if (url.pathname === '/api/v1/command' && method === 'GET') {
                 return jsonResponse(commandList);
             }
+            if (url.pathname.startsWith('/api/v1/command/') && method === 'GET') {
+                const id = Number(url.pathname.slice('/api/v1/command/'.length));
+                const match = (commandList as { id?: number }[]).find(c => c.id === id);
+                if (match !== undefined) return jsonResponse(match);
+            }
             return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
         }) as unknown as typeof fetch;
 
@@ -1923,7 +1934,7 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
     });
 
     it('registers an unsettled guard if an in-lane ManualImport poll times out and clears it once Sonarr settles', async () => {
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         let manualImportStatus = 'queued';
         const impl = (async (input: string | URL | Request, init?: RequestInit) => {
             const url = new URL(input instanceof Request ? input.url : String(input));
@@ -2364,12 +2375,13 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
         const jfId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
         let identifyCalls = 0;
+        let stillRebuilding = true;
 
         const impl = (async (input: string | URL | Request, init?: RequestInit) => {
             const url = new URL(input instanceof Request ? input.url : String(input));
             const method = init?.method ?? 'GET';
             if (url.pathname === `/Shows/${jfId}/Episodes`) {
-                if (identifyCalls > 0) {
+                if (identifyCalls > 0 && stillRebuilding) {
                     // Simulate Jellyfin still rebuilding episodes after synchronous RemoteSearch/Apply.
                     return jsonResponse({ Items: [] });
                 }
@@ -2419,8 +2431,14 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         expect(done.structuredContent.applied).toBe(true);
         expect(done.structuredContent.result).toMatchObject({ verified: false });
 
-        // Even though Jellyfin identify returned `settled: true`, the short read keeps the cooldown active!
+        // Even though Jellyfin identify returned `settled: true`, the short read keeps the full 120s cooldown active!
         await expect(call('fix_metadata', { id: `jellyfin:${jfId}` })).rejects.toThrow(/recently started a fix_metadata repair/);
+        await vi.advanceTimersByTimeAsync(20_000);
+        await expect(call('fix_metadata', { id: `jellyfin:${jfId}` })).rejects.toThrow(/recently started a fix_metadata repair/);
+        stillRebuilding = false;
+        await vi.advanceTimersByTimeAsync(METADATA_REPAIR_TIMEOUT_MS);
+        const afterCooldown = await call('fix_metadata', { id: `jellyfin:${jfId}` });
+        expect(afterCooldown.structuredContent.confirm_token).toBeDefined();
     });
 
     it('keeps legacy retagFiles fallback inside apply (holding the write lane) when an adapter does not implement startRetagFiles', async () => {
@@ -2475,5 +2493,486 @@ describe('#30 and #32: reload survival, ambiguous failures, remaining write guar
         retagGate.open();
         await Promise.all([runRetag, runDel]);
         expect(secondWriteEntered).toBe(true);
+    });
+
+    it('retains ambiguous_post grace window on unreadable 201 command JSON and on missing commandId', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        let postMode: 'malformed201' | 'missingId' = 'malformed201';
+        let commandList: unknown[] = [];
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v1/artist/101') return jsonResponse({ id: 101, artistName: 'Artist One', monitored: true });
+            if (url.pathname === '/api/v1/retag') return jsonResponse(RETAG_FIXTURE);
+            if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
+            if (url.pathname === '/api/v1/command' && method === 'POST') {
+                if (postMode === 'malformed201') {
+                    return new Response('{truncated-json', { status: 201, headers: { 'content-type': 'application/json' } });
+                }
+                return jsonResponse({ name: 'RetagFiles', status: 'queued' }, 201);
+            }
+            if (url.pathname === '/api/v1/command' && method === 'GET') return jsonResponse(commandList);
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8691);
+        const lidarr = new LidarrAdapter(cfg, impl);
+        const ctx = writeContext({ lidarr: cfg });
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, {}, ctx.library, undefined, undefined, [lidarr]);
+
+        // 1. Malformed 201 JSON on POST /command keeps ambiguous_post guard even when /command returns [].
+        const p1 = await call('fix_metadata', { id: 'lidarr:101' });
+        await expect(call('fix_metadata', { id: 'lidarr:101', confirm: p1.structuredContent.confirm_token })).rejects.toThrow(ServiceError);
+        await expect(call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
+
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
+        const p2 = await call('fix_metadata', { id: 'lidarr:101' });
+        expect(p2.structuredContent.confirm_token).toBeDefined();
+
+        // 2. Valid 201 JSON with no commandId also honors the grace window when /command is initially [].
+        postMode = 'missingId';
+        const res = await call('fix_metadata', { id: 'lidarr:101', confirm: p2.structuredContent.confirm_token });
+        expect(res.structuredContent.result).toMatchObject({ verified: false, status: 'unknown' });
+        await expect(call('fix_metadata', { id: 'lidarr:101' })).rejects.toThrow(/could not confirm whether it has finished/);
+
+        await vi.advanceTimersByTimeAsync(AMBIGUOUS_POST_GRACE_MS + 1_000);
+        commandList = [];
+        const p3 = await call('fix_metadata', { id: 'lidarr:101' });
+        expect(p3.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('blocks other-scope release searches and grabs after an ambiguous grab POST until its window clears, while ETIMEDOUT does not arm search ambiguity', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        let grabMode: 'gateway504' | 'ok' = 'gateway504';
+        let movie2Mode: 'ok' | 'etimedout' = 'etimedout';
+        let movie2Searches = 0;
+        let grabPosts = 0;
+        const releaseRow = [
+            { guid: 'ambig-grab-guid', indexerId: 3, indexer: 'Indexer 1', title: 'Shared.1080p', protocol: 'usenet', rejected: false, rejections: [] }
+        ];
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v3/movie/1') return jsonResponse({ id: 1, title: 'Film 1', year: 2020 });
+            if (url.pathname === '/api/v3/movie/2') return jsonResponse({ id: 2, title: 'Film 2', year: 2021 });
+            if (url.pathname === '/api/v3/release' && method === 'GET') {
+                const movieId = url.searchParams.get('movieId');
+                if (movieId === '2') {
+                    movie2Searches += 1;
+                    if (movie2Mode === 'etimedout') {
+                        const err = new TypeError('fetch failed');
+                        (err as { cause?: unknown }).cause = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+                        throw err;
+                    }
+                }
+                return jsonResponse(releaseRow);
+            }
+            if (url.pathname === '/api/v3/release' && method === 'POST') {
+                grabPosts += 1;
+                if (grabMode === 'gateway504') return jsonResponse({ message: 'gateway timeout' }, 504);
+                return jsonResponse({});
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(7887);
+        const radarr = new RadarrAdapter(cfg, impl);
+        const ctx = writeContext({ radarr: cfg });
+        const { server, call } = fakeServer();
+        registerGetReleases(server, [radarr]);
+        registerGrabRelease(server, ctx, [radarr]);
+
+        // 1. ETIMEDOUT on movie 2 search is preflight and MUST NOT block movie 1's grab!
+        await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow();
+        movie2Mode = 'ok';
+        const p1 = await call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3 });
+
+        // 2. Movie 1's grab POST hits 504 (ambiguous): movie 2's get_releases AND grab_release MUST be refused without hitting /release!
+        const beforeSearches = movie2Searches;
+        await expect(
+            call('grab_release', { service: 'radarr', id: '1', guid: 'ambig-grab-guid', indexer_id: 3, confirm: p1.structuredContent.confirm_token })
+        ).rejects.toThrow(ServiceError);
+        expect(grabPosts).toBe(1);
+
+        await expect(call('get_releases', { service: 'radarr', id: '2' })).rejects.toThrow(/release grab on radarr ended without a definitive response/);
+        expect(movie2Searches).toBe(beforeSearches);
+
+        // Same-scope search (movie 1) is still allowed during movie 1's own grab window.
+        const sameScope = await call('get_releases', { service: 'radarr', id: '1' });
+        expect(sameScope).toBeDefined();
+
+        // Once the grab ambiguity window expires, movie 2 searches and grabs work normally.
+        await vi.advanceTimersByTimeAsync(RELEASE_SEARCH_TIMEOUT_MS + 1_000);
+        grabMode = 'ok';
+        const p2 = await call('grab_release', { service: 'radarr', id: '2', guid: 'ambig-grab-guid', indexer_id: 3 });
+        const g2 = await call('grab_release', { service: 'radarr', id: '2', guid: 'ambig-grab-guid', indexer_id: 3, confirm: p2.structuredContent.confirm_token });
+        expect(g2.structuredContent.applied).toBe(true);
+        expect(movie2Searches).toBeGreaterThan(beforeSearches);
+    });
+
+    it('preserves status and preflight across PlexAdapter #step so 504 holds 120s cooldown while ECONNREFUSED clears immediately', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
+        let refreshMode: 'econnrefused' | 'gateway504' = 'econnrefused';
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/library/metadata/10/allLeaves') {
+                return jsonResponse({
+                    MediaContainer: {
+                        Metadata: [
+                            { type: 'episode', ratingKey: '101', title: 'Wrong', parentIndex: 1, index: 1, Media: [{ Part: [{ file: '/media/Show 1/S01E02.mkv' }] }] }
+                        ]
+                    }
+                });
+            }
+            if (url.pathname === '/library/metadata/10/matches') {
+                return jsonResponse({ MediaContainer: { SearchResult: [{ guid: 'plex://show/abc', name: 'Show 1', year: 2020 }] } });
+            }
+            if (url.pathname === '/library/metadata/10/match' && method === 'PUT') return new Response('', { status: 200 });
+            if (url.pathname === '/library/metadata/10/refresh' && method === 'PUT') {
+                if (refreshMode === 'econnrefused') {
+                    const err = new TypeError('fetch failed');
+                    (err as { cause?: unknown }).cause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+                    throw err;
+                }
+                return jsonResponse({ message: 'gateway timeout' }, 504);
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const plexCfg = {
+            url: 'http://192.0.2.47:32400',
+            token: 't',
+            timeout_ms: 10_000,
+            allow_metadata_repair: true,
+            permissions: { safe_write: true, destructive: true }
+        } as unknown as AnyServiceConfig;
+        const plex = new PlexAdapter(plexCfg as never, impl);
+        const merged = [
+            { kind: 'series', title: 'Show 1', ids: {}, media_servers: { plex: { itemId: '10' } }, playback: { service: 'plex', itemId: '10' } }
+        ];
+        const loader = {
+            load: async () => ({ index: { all: () => merged, search: () => merged }, degraded: [] }),
+            invalidate: vi.fn()
+        } as unknown as LibraryLoader;
+        const ctx: WriteContext = {
+            permissions: permissionSourceFrom(instancesOf({ plex: plexCfg })),
+            confirm: new ConfirmTokens(),
+            audit: WriteAudit.ephemeral(),
+            library: loader
+        };
+        const identity = { resolve: async () => ({ id: '1', name: 'user1' }) } as unknown as IdentityResolver;
+        const timing: RepairTiming = { pollMs: 5_000, waitMs: 10_000, sleep: ms => new Promise(r => setTimeout(r, ms)) };
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, { primary: { adapter: plex, identity } }, loader, timing);
+
+        // 1. Preflight ECONNREFUSED on Plex refresh clears the guard immediately.
+        const p1 = await call('fix_metadata', { id: 'plex:10' });
+        await expect(call('fix_metadata', { id: 'plex:10', confirm: p1.structuredContent.confirm_token })).rejects.toThrow(ServiceError);
+        const p2 = await call('fix_metadata', { id: 'plex:10' });
+        expect(p2.structuredContent.confirm_token).toBeDefined();
+
+        // 2. Gateway 504 on Plex refresh retains the 120s cooldown (METADATA_REPAIR_TIMEOUT_MS).
+        refreshMode = 'gateway504';
+        await expect(call('fix_metadata', { id: 'plex:10', confirm: p2.structuredContent.confirm_token })).rejects.toThrow(ServiceError);
+        await expect(call('fix_metadata', { id: 'plex:10' })).rejects.toThrow(/recently started a fix_metadata repair/);
+        await vi.advanceTimersByTimeAsync(30_000);
+        await expect(call('fix_metadata', { id: 'plex:10' })).rejects.toThrow(/recently started a fix_metadata repair/);
+        await vi.advanceTimersByTimeAsync(METADATA_REPAIR_TIMEOUT_MS);
+        const p3 = await call('fix_metadata', { id: 'plex:10' });
+        expect(p3.structuredContent.confirm_token).toBeDefined();
+    });
+
+    it('serializes magnet duplicate checks across two qBittorrent aliases sharing one backend URL', async () => {
+        const hash = 'b'.repeat(40);
+        const magnet = `magnet:?xt=urn:btih:${hash}`;
+        const addGate = gate();
+        const stored = new Set<string>();
+        let addCalls = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v2/auth/login') {
+                return new Response('Ok.', { status: 200, headers: { 'set-cookie': 'SID=abc; Path=/' } });
+            }
+            if (url.pathname === '/api/v2/torrents/info') {
+                const requested = (url.searchParams.get('hashes') ?? '').toLowerCase();
+                if (requested !== '' && stored.has(requested)) {
+                    return jsonResponse([{ hash: requested, name: 'Test Torrent' }]);
+                }
+                return jsonResponse([]);
+            }
+            if (url.pathname === '/api/v2/torrents/add' && method === 'POST') {
+                addCalls += 1;
+                await addGate.opened;
+                stored.add(hash);
+                return new Response('Ok.', { status: 200 });
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfgA = { name: 'a', url: 'http://192.0.2.48:8080', username: 'u', password: 'p', timeout_ms: 10_000, permissions: { safe_write: true, destructive: true } } as unknown as AnyServiceConfig;
+        const cfgB = { name: 'b', url: 'http://192.0.2.48:8080/', username: 'u', password: 'p', timeout_ms: 10_000, permissions: { safe_write: true, destructive: true } } as unknown as AnyServiceConfig;
+        const qbitA = new QbittorrentAdapter(cfgA as never, impl);
+        const qbitB = new QbittorrentAdapter(cfgB as never, impl);
+        expect(qbitA.backendKey).toBe(qbitB.backendKey);
+
+        const ctx: WriteContext = {
+            permissions: permissionSourceFrom(listInstances({ services: { qbittorrent: [cfgA, cfgB] } } as never)),
+            confirm: new ConfirmTokens(),
+            audit: WriteAudit.ephemeral(),
+            library: { load: async () => ({ index: { all: () => [] }, degraded: [] }), invalidate: vi.fn() } as unknown as LibraryLoader
+        };
+        const { server, call } = fakeServer();
+        registerGrabRelease(server, ctx, [qbitA, qbitB]);
+
+        const pA = await call('grab_release', { service: 'qbittorrent', instance: 'a', magnet });
+        const pB = await call('grab_release', { service: 'qbittorrent', instance: 'b', magnet });
+
+        const runA = call('grab_release', { service: 'qbittorrent', instance: 'a', magnet, confirm: pA.structuredContent.confirm_token });
+        await vi.waitFor(() => expect(addCalls).toBe(1));
+        const runB = call('grab_release', { service: 'qbittorrent', instance: 'b', magnet, confirm: pB.structuredContent.confirm_token });
+        await flush();
+        expect(addCalls).toBe(1);
+
+        addGate.open();
+        const [resA, resB] = await Promise.all([runA, runB]);
+        expect(resA.structuredContent.result).toMatchObject({ added: `qbittorrent/a:${hash}` });
+        expect(resB.structuredContent.result).toMatchObject({ alreadyPresent: `qbittorrent/b:${hash}` });
+    });
+
+    it('guards already-matching artists in bulk Lidarr artist-policy writes when another artist changes', async () => {
+        const retagGate = gate();
+        let retagPosts = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            if (url.pathname === '/api/v1/artist/101') return jsonResponse({ id: 101, artistName: 'Artist One', monitored: false, monitorNewItems: 'none' });
+            if (url.pathname === '/api/v1/artist') {
+                return jsonResponse([
+                    // Artist 101 already matches `monitored: false`, while Artist 102 will change.
+                    { id: 101, artistName: 'Artist One', monitored: false, monitorNewItems: 'none' },
+                    { id: 102, artistName: 'Artist Two', monitored: true, monitorNewItems: 'all' }
+                ]);
+            }
+            if (url.pathname === '/api/v1/retag') return jsonResponse(RETAG_FIXTURE);
+            if (url.pathname === '/api/v1/config/metadataprovider') return jsonResponse(LIDARR_SETTINGS);
+            if (url.pathname === '/api/v1/command' && method === 'POST') {
+                retagPosts += 1;
+                return jsonResponse({ id: 88, name: 'RetagFiles', status: 'queued' });
+            }
+            if (url.pathname === '/api/v1/command/88') {
+                await retagGate.opened;
+                return jsonResponse({ id: 88, name: 'RetagFiles', status: 'completed' });
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8692);
+        const lidarr = new LidarrAdapter(cfg, impl);
+        const ctx = writeContext({ lidarr: cfg });
+        const { server, call } = fakeServer();
+        registerFixMetadata(server, ctx, {}, ctx.library, undefined, undefined, [lidarr]);
+        registerUpdateMedia(server, ctx, [lidarr]);
+
+        const pRetag = await call('fix_metadata', { id: 'lidarr:101' });
+        const runRetag = call('fix_metadata', { id: 'lidarr:101', confirm: pRetag.structuredContent.confirm_token });
+        await vi.waitFor(() => expect(retagPosts).toBe(1));
+
+        // Even though artist 101 already has monitored=false, bulk artist editor still saves artist 101, so it MUST refuse!
+        await expect(call('update_media', { service: 'lidarr', monitored: false })).rejects.toThrow(/RetagFiles command \(command 88\)/);
+
+        retagGate.open();
+        await runRetag;
+    });
+
+    it('reads rotated rename caughtInWindow right after format restoration so imports during pass 2 are not attributed to the temporary window', async () => {
+        const pass2Gate = gate();
+        let manualImportApplied = false;
+        let formatRestored = false;
+        let pass2Posted = false;
+        const historyRecords: { id: number; data: { importedPath: string } }[] = [];
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+            if (url.pathname === '/api/v3/series/6') return jsonResponse({ id: 6, title: 'Show 1', path: '/media/Show 1', seriesType: 'standard' });
+            if (url.pathname === '/api/v3/episode') {
+                return jsonResponse([
+                    { id: 101, seriesId: 6, seasonNumber: 1, episodeNumber: 1, episodeFileId: manualImportApplied ? 502 : 501, hasFile: true, monitored: true },
+                    { id: 102, seriesId: 6, seasonNumber: 1, episodeNumber: 2, episodeFileId: manualImportApplied ? 501 : 502, hasFile: true, monitored: true }
+                ]);
+            }
+            if (url.pathname === '/api/v3/episodefile') {
+                return jsonResponse([
+                    { id: 501, seriesId: 6, seasonNumber: 1, relativePath: 'Season 01/Show 1 - S01E01.mkv', path: '/media/Show 1/Season 01/Show 1 - S01E01.mkv', quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }] },
+                    { id: 502, seriesId: 6, seasonNumber: 1, relativePath: 'Season 01/Show 1 - S01E02.mkv', path: '/media/Show 1/Season 01/Show 1 - S01E02.mkv', quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }] }
+                ]);
+            }
+            if (url.pathname === '/api/v3/manualimport' && method === 'GET') {
+                return jsonResponse([
+                    { path: '/media/Show 1/Season 01/Show 1 - S01E01.mkv', relativePath: 'Season 01/Show 1 - S01E01.mkv', name: 'Show 1 - S01E01.mkv', series: { id: 6 }, seasonNumber: 1, episodes: [{ id: manualImportApplied ? 102 : 101 }], episodeFileId: 501, quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }], rejections: [] },
+                    { path: '/media/Show 1/Season 01/Show 1 - S01E02.mkv', relativePath: 'Season 01/Show 1 - S01E02.mkv', name: 'Show 1 - S01E02.mkv', series: { id: 6 }, seasonNumber: 1, episodes: [{ id: manualImportApplied ? 101 : 102 }], episodeFileId: 502, quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }], rejections: [] }
+                ]);
+            }
+            if (url.pathname === '/api/v3/config/naming' && method === 'GET') {
+                return jsonResponse({ id: 1, standardEpisodeFormat: '{Series Title} - S{season:00}E{episode:00}' });
+            }
+            if (url.pathname === '/api/v3/config/naming' && method === 'PUT') {
+                if (typeof body?.standardEpisodeFormat === 'string' && !body.standardEpisodeFormat.endsWith(RENAME_MARKER)) {
+                    formatRestored = true;
+                }
+                return jsonResponse(body);
+            }
+            if (url.pathname === '/api/v3/history') {
+                return jsonResponse({ records: historyRecords });
+            }
+            if (url.pathname === '/api/v3/rename') {
+                return jsonResponse(
+                    pass2Posted
+                        ? []
+                        : [
+                              { episodeFileId: 501, existingPath: 'Season 01/Show 1 - S01E01.mkv', newPath: 'Season 01/Show 1 - S01E02.mkv' },
+                              { episodeFileId: 502, existingPath: 'Season 01/Show 1 - S01E02.mkv', newPath: 'Season 01/Show 1 - S01E01.mkv' }
+                          ]
+                );
+            }
+            if (url.pathname === '/api/v3/command' && method === 'GET') return jsonResponse([]);
+            if (url.pathname === '/api/v3/command' && method === 'POST') {
+                if (body?.name === 'ManualImport') {
+                    manualImportApplied = true;
+                    return jsonResponse({ id: 10, name: 'ManualImport', status: 'queued' });
+                }
+                if (body?.name === 'RenameFiles' && !formatRestored) return jsonResponse({ id: 41, name: 'RenameFiles', status: 'queued' });
+                pass2Posted = true;
+                return jsonResponse({ id: 42, name: 'RenameFiles', status: 'queued' });
+            }
+            if (url.pathname === '/api/v3/command/10') return jsonResponse({ id: 10, name: 'ManualImport', status: 'completed' });
+            if (url.pathname === '/api/v3/command/41') return jsonResponse({ id: 41, name: 'RenameFiles', status: 'completed', message: 'Renamed 2 files' });
+            if (url.pathname === '/api/v3/command/42') {
+                await pass2Gate.opened;
+                return jsonResponse({ id: 42, name: 'RenameFiles', status: 'completed', message: 'Renamed 2 files' });
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8998);
+        const sonarr = new SonarrAdapter(cfg, impl);
+        const ctx = writeContext({ sonarr: cfg });
+        const { server, call } = fakeServer();
+        registerImportDownload(server, ctx, [sonarr]);
+
+        const remapArgs = {
+            service: 'sonarr',
+            action: 'remap',
+            id: '6',
+            reassignments: [
+                { path: 'Season 01/Show 1 - S01E01.mkv', season: 1, episode: 2 },
+                { path: 'Season 01/Show 1 - S01E02.mkv', season: 1, episode: 1 }
+            ]
+        };
+        const preview = await call('import_download', remapArgs);
+
+        const remapRun = call('import_download', {
+            ...remapArgs,
+            confirm: preview.structuredContent.confirm_token
+        });
+
+        await vi.waitFor(() => expect(pass2Posted).toBe(true));
+        // An import arriving during pass 2 (after format restoration) should NOT appear in caughtInWindow!
+        historyRecords.push({ id: 99, data: { importedPath: `/media/Other Show/S01E01${RENAME_MARKER}.mkv` } });
+        pass2Gate.open();
+
+        const res = await remapRun;
+        expect(res.structuredContent.applied).toBe(true);
+        expect((res.structuredContent.result as { caughtInWindow?: string[] }).caughtInWindow).toBeUndefined();
+    });
+
+    it('batches multiple unsettled ManualImport command checks into a single GET /command call during backend-wide remap checks', async () => {
+        let nextCmdId = 200;
+        let commandListGets = 0;
+        let perIdCommandGets = 0;
+
+        const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+            const method = init?.method ?? 'GET';
+            const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+            if (url.pathname === '/api/v3/queue') {
+                return jsonResponse({
+                    records: [
+                        { id: 1, downloadId: 'dl-a', seriesId: 10, title: 'Download A', trackedDownloadState: 'importPending', outputPath: '/media/downloads/a' },
+                        { id: 2, downloadId: 'dl-b', seriesId: 11, title: 'Download B', trackedDownloadState: 'importPending', outputPath: '/media/downloads/b' },
+                        { id: 3, downloadId: 'dl-c', seriesId: 12, title: 'Download C', trackedDownloadState: 'importPending', outputPath: '/media/downloads/c' }
+                    ]
+                });
+            }
+            if (url.pathname === '/api/v3/manualimport' && method === 'GET') {
+                const dl = url.searchParams.get('downloadId');
+                if (dl !== null) {
+                    const seriesId = dl === 'dl-a' ? 10 : dl === 'dl-b' ? 11 : 12;
+                    return jsonResponse([{ path: `/media/downloads/${dl}/ep.mkv`, name: 'ep.mkv', series: { id: seriesId }, seasonNumber: 1, episodes: [{ id: seriesId * 10 }], quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }], rejections: [] }]);
+                }
+                if (url.searchParams.get('seriesId') === '6') {
+                    return jsonResponse([
+                        { path: '/media/Show 1/Season 01/Show 1 - S01E01.mkv', relativePath: 'Season 01/Show 1 - S01E01.mkv', name: 'Show 1 - S01E01.mkv', series: { id: 6 }, seasonNumber: 1, episodes: [{ id: 101 }], episodeFileId: 501, quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }], rejections: [] }
+                    ]);
+                }
+                return jsonResponse([]);
+            }
+            if (url.pathname === '/api/v3/command' && method === 'POST' && body?.name === 'ManualImport') {
+                return jsonResponse({ id: nextCmdId++, name: 'ManualImport', status: 'queued' });
+            }
+            if (url.pathname === '/api/v3/command' && method === 'GET') {
+                commandListGets += 1;
+                return jsonResponse([]);
+            }
+            if (url.pathname.startsWith('/api/v3/command/') && method === 'GET') {
+                perIdCommandGets += 1;
+                return jsonResponse({ id: 999, name: 'ManualImport', status: 'completed' });
+            }
+            if (url.pathname === '/api/v3/series/6') return jsonResponse({ id: 6, title: 'Show 1', path: '/media/Show 1', seriesType: 'standard' });
+            if (url.pathname === '/api/v3/episode') {
+                return jsonResponse([
+                    { id: 101, seriesId: 6, seasonNumber: 1, episodeNumber: 1, episodeFileId: 501, hasFile: true, monitored: true },
+                    { id: 102, seriesId: 6, seasonNumber: 1, episodeNumber: 2, episodeFileId: 0, hasFile: false, monitored: true }
+                ]);
+            }
+            if (url.pathname === '/api/v3/episodefile') {
+                return jsonResponse([
+                    { id: 501, seriesId: 6, seasonNumber: 1, relativePath: 'Season 01/Show 1 - S01E01.mkv', path: '/media/Show 1/Season 01/Show 1 - S01E01.mkv', quality: { quality: { id: 1, name: 'HDTV-1080p' } }, languages: [{ id: 1, name: 'English' }] }
+                ]);
+            }
+            return jsonResponse({ message: `unmocked ${method} ${url.pathname}` }, 404);
+        }) as unknown as typeof fetch;
+
+        const cfg = fullPerms(8999);
+        const sonarr = new SonarrAdapter(cfg, impl);
+        const ctx = writeContext({ sonarr: cfg });
+        const { server, call } = fakeServer();
+        registerImportDownload(server, ctx, [sonarr]);
+
+        // Queue three fire-and-forget ManualImport commands across three different series.
+        for (const download_id of ['dl-a', 'dl-b', 'dl-c']) {
+            const p = await call('import_download', { service: 'sonarr', action: 'import', download_id });
+            await call('import_download', { service: 'sonarr', action: 'import', download_id, confirm: p.structuredContent.confirm_token });
+        }
+
+        // Backend-wide check for a remap on series 6 should clear all 3 unsettled entries in ONE GET /command!
+        const remapPreview = await call('import_download', {
+            service: 'sonarr',
+            action: 'remap',
+            id: '6',
+            reassignments: [{ path: 'Season 01/Show 1 - S01E01.mkv', season: 1, episode: 2 }]
+        });
+        expect(remapPreview.structuredContent.confirm_token).toBeDefined();
+        expect(commandListGets).toBe(1);
+        expect(perIdCommandGets).toBe(0);
     });
 });

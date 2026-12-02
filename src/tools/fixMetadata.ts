@@ -1187,7 +1187,7 @@ ${note}`;
             }
 
             const { adapter, series, providerId, before, settled, matchedTo, read, guardScope, key, guardToken } = payload;
-            let keepCooldown = false;
+            let cooldownMs = 0;
             try {
                 const matched =
                     matchedTo === undefined ? '' : ` Matched to ${titled(matchedTo.name, matchedTo.year)}.`;
@@ -1232,7 +1232,7 @@ ${note}`;
                 const waited = `${Math.round(waitedMs / 1000)} seconds`;
 
                 if (after === undefined) {
-                    keepCooldown = timing.waitMs > 0;
+                    cooldownMs = timing.waitMs > 0 ? Math.max(timing.waitMs, METADATA_REPAIR_TIMEOUT_MS) : 0;
                     return {
                         mismatchesBefore: b,
                         comparedBefore: before.compared,
@@ -1248,9 +1248,15 @@ ${note}`;
                         : ` ${lockedBefore} of them ${lockedBefore === 1 ? 'is' : 'are'} on a field locked in ${serverName(adapter)}, which no repair overwrites; unlock it on the item first.`;
 
                 // Keep a bounded cooldown whenever the read-back could not verify
-                // the item finished rebuilding (including a short `compared` read
-                // even after a synchronous identify).
-                keepCooldown = timing.waitMs > 0 && (after.compared < before.compared || (!held && !settled));
+                // the item finished rebuilding. A short `compared` count shows the
+                // server is still actively rebuilding even when `waitMs` is shorter.
+                if (timing.waitMs > 0) {
+                    if (after.compared < before.compared) {
+                        cooldownMs = Math.max(timing.waitMs, METADATA_REPAIR_TIMEOUT_MS);
+                    } else if (!held && !settled) {
+                        cooldownMs = timing.waitMs;
+                    }
+                }
 
                 /**
                  * The write succeeding and the problem being fixed are two different
@@ -1286,13 +1292,13 @@ ${note}`;
                               'Run get_metadata_issues again in a few minutes. If they are still there, this repair does not fix them.'
                 };
             } catch (err) {
-                keepCooldown = timing.waitMs > 0;
+                cooldownMs = timing.waitMs > 0 ? Math.max(timing.waitMs, METADATA_REPAIR_TIMEOUT_MS) : 0;
                 throw err;
             } finally {
                 const repairs = activeRepairsByScope.get(guardScope);
                 if (repairs?.get(key)?.token === guardToken) {
-                    if (keepCooldown) {
-                        repairs.set(key, { state: 'cooldown', token: guardToken, until: performance.now() + timing.waitMs });
+                    if (cooldownMs > 0) {
+                        repairs.set(key, { state: 'cooldown', token: guardToken, until: performance.now() + cooldownMs });
                     } else {
                         repairs.delete(key);
                     }

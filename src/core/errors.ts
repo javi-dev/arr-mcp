@@ -56,12 +56,14 @@ export class ServiceError extends Error {
     readonly status: number | undefined;
     /** True when the failure happened before any HTTP request reached the service (breaker open, DNS, ECONNREFUSED, TLS handshake). */
     readonly preflight: boolean | undefined;
+    /** True when the service accepted the request (e.g. HTTP 2xx) but the response body could not be read or parsed. */
+    readonly ambiguous: boolean | undefined;
 
     constructor(
         kind: ServiceErrorKind,
         service: string,
         detail: string,
-        opts?: { remedy?: string; cause?: unknown; reason?: 'unknown_user'; status?: number; preflight?: boolean }
+        opts?: { remedy?: string; cause?: unknown; reason?: 'unknown_user'; status?: number; preflight?: boolean; ambiguous?: boolean }
     ) {
         super(
             formatServiceError(kind, service, detail, opts?.remedy),
@@ -75,6 +77,7 @@ export class ServiceError extends Error {
         this.reason = opts?.reason;
         this.status = opts?.status;
         this.preflight = opts?.preflight;
+        this.ambiguous = opts?.ambiguous;
     }
 }
 
@@ -330,7 +333,8 @@ export function classifyFetchError(err: unknown, service: string, url: string): 
         // simply time out again, doubling the wait for no new information.
         return new ServiceError('Unreachable', service, `connection to ${host} timed out`, {
             remedy: 'Nothing answered at that address. Check the IP and port, and that a firewall is not dropping the packets.',
-            cause: err
+            cause: err,
+            preflight: true
         });
     }
 

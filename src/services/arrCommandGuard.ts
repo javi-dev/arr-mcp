@@ -75,6 +75,13 @@ type PendingEntry = {
 export const AMBIGUOUS_POST_GRACE_MS = 30_000;
 
 /**
+ * Once a backend accumulates more than this many tracked entries (for example
+ * from many fire-and-forget `ManualImport` calls), trigger a single background
+ * `GET /command` sweep to prune settled entries.
+ */
+const UNSETTLED_SWEEP_THRESHOLD = 64;
+
+/**
  * HTTP status codes where an upstream proxy or gateway may have cut the
  * connection while the backend service is still executing the request.
  */
@@ -83,6 +90,7 @@ const AMBIGUOUS_HTTP_STATUSES = new Set([408, 502, 504, 522, 524]);
 const guardScopeStorage = new AsyncLocalStorage<object>();
 const httpByOwner = new WeakMap<object, ServiceHttp>();
 const pendingByScope = new WeakMap<object, Map<string, Map<string, Set<PendingEntry>>>>();
+const sweepingByScope = new WeakMap<object, Set<string>>();
 
 /**
  * Runs a write-tool invocation under a shared guard scope (the Runtime's
@@ -108,14 +116,16 @@ export function registerArrGuardHttp(owner: object, http: ServiceHttp): void {
 
 /**
  * True when an error leaves the backend's execution state ambiguous: a request
- * that reached the transport and ended with a timeout, socket drop, or gateway
- * timeout (`408`/`502`/`504`/`522`/`524`). Preflight errors where nothing
- * reached the server (circuit breaker open, DNS failure, connection refused,
- * TLS handshake failure) and definitive backend HTTP responses return false.
+ * that reached the transport and ended with a timeout, socket drop, gateway
+ * timeout (`408`/`502`/`504`/`522`/`524`), or an unreadable `2xx` response
+ * body (`ambiguous: true`). Preflight errors where nothing reached the server
+ * (circuit breaker open, DNS failure, connection refused, TLS handshake
+ * failure) and definitive backend HTTP responses return false.
  */
 export const isAmbiguousTransportError = (err: unknown): boolean => {
     if (!(err instanceof ServiceError)) return false;
     if (err.preflight === true) return false;
+    if (err.ambiguous === true) return true;
     if (err.status !== undefined) return AMBIGUOUS_HTTP_STATUSES.has(err.status);
     return err.kind === 'Timeout' || err.kind === 'Unreachable';
 };
@@ -190,6 +200,41 @@ function rowTargetsItem(
     return true;
 }
 
+function probeFromCommandList(
+    rows: readonly RawCommandRow[],
+    kind: GuardedArrKind,
+    itemId: string,
+    commandName: GuardedArrCommandName,
+    commandId: number | undefined
+): ProbeResult {
+    if (commandId !== undefined) {
+        const row = rows.find(r => r.id === commandId);
+        if (row === undefined) return { state: 'settled' };
+        return { state: classifyCommandStatus(row.status) };
+    }
+    const wantedId = Number(itemId);
+    let sawUnknown = false;
+    for (const row of rows) {
+        if (!rowTargetsItem(row, kind, commandName, wantedId)) continue;
+        const status = classifyCommandStatus(row.status);
+        if (status === 'active') {
+            const id = typeof row.id === 'number' && Number.isInteger(row.id) && row.id > 0 ? row.id : undefined;
+            return id === undefined ? { state: 'active' } : { state: 'active', matchedId: id };
+        }
+        if (status === 'unknown') sawUnknown = true;
+    }
+    return { state: sawUnknown ? 'unknown' : 'settled' };
+}
+
+async function fetchCommandList(http: ServiceHttp): Promise<RawCommandRow[] | undefined> {
+    try {
+        const rows = await http.get<RawCommandRow[]>(`${http.apiRoot}/command`);
+        return Array.isArray(rows) ? rows : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
 async function probeLiveCommand(
     http: ServiceHttp,
     kind: GuardedArrKind,
@@ -208,23 +253,57 @@ async function probeLiveCommand(
         }
     }
 
+    const rows = await fetchCommandList(http);
+    if (rows === undefined) return { state: 'unknown' };
+    return probeFromCommandList(rows, kind, itemId, commandName, undefined);
+}
+
+function backendEntryCount(table: Map<string, Set<PendingEntry>>): number {
+    let total = 0;
+    for (const entries of table.values()) total += entries.size;
+    return total;
+}
+
+/**
+ * Best-effort single-request sweep triggered only once a backend accumulates
+ * many entries (e.g. fire-and-forget `ManualImport` commands across many
+ * items), pruning entries that the live `/command` list confirms are settled.
+ */
+async function sweepUnsettledBackend(scope: object, backend: string, http: ServiceHttp): Promise<void> {
+    let activeSweeps = sweepingByScope.get(scope);
+    if (activeSweeps === undefined) {
+        activeSweeps = new Set();
+        sweepingByScope.set(scope, activeSweeps);
+    }
+    if (activeSweeps.has(backend)) return;
+    activeSweeps.add(backend);
     try {
-        const rows = await http.get<RawCommandRow[]>(`${http.apiRoot}/command`);
-        if (!Array.isArray(rows)) return { state: 'unknown' };
-        const wantedId = Number(itemId);
-        let sawUnknown = false;
-        for (const row of rows) {
-            if (!rowTargetsItem(row, kind, commandName, wantedId)) continue;
-            const status = classifyCommandStatus(row.status);
-            if (status === 'active') {
-                const id = typeof row.id === 'number' && Number.isInteger(row.id) && row.id > 0 ? row.id : undefined;
-                return id === undefined ? { state: 'active' } : { state: 'active', matchedId: id };
+        const rows = await fetchCommandList(http);
+        if (rows === undefined) return;
+        const table = pendingByScope.get(scope)?.get(backend);
+        if (table === undefined) return;
+        const now = performance.now();
+        for (const [key, entries] of [...table.entries()]) {
+            for (const entry of [...entries]) {
+                if (entry.state === 'active') continue;
+                const probe = probeFromCommandList(rows, entry.kind, entry.itemId, entry.commandName, entry.commandId);
+                if (probe.state === 'active') {
+                    if (entry.state === 'ambiguous_post' && probe.matchedId !== undefined) {
+                        entry.commandId = probe.matchedId;
+                        entry.state = 'unsettled';
+                        entry.graceUntil = undefined;
+                    }
+                    continue;
+                }
+                if (probe.state === 'settled') {
+                    if (entry.state === 'ambiguous_post' && now < (entry.graceUntil ?? 0)) continue;
+                    deleteEntry(scope, backend, key, entry);
+                }
             }
-            if (status === 'unknown') sawUnknown = true;
         }
-        return { state: sawUnknown ? 'unknown' : 'settled' };
-    } catch {
-        return { state: 'unknown' };
+    } finally {
+        activeSweeps.delete(backend);
+        if (activeSweeps.size === 0) sweepingByScope.delete(scope);
     }
 }
 
@@ -274,6 +353,10 @@ export function registerPendingArrCommand(
     };
     entries.add(entry);
 
+    if (backendEntryCount(table) > UNSETTLED_SWEEP_THRESHOLD) {
+        void sweepUnsettledBackend(scope, backend, httpByOwner.get(owner) ?? http).catch(() => {});
+    }
+
     const stillPresent = (): boolean => pendingByScope.get(scope)?.get(backend)?.get(key)?.has(entry) === true;
 
     return {
@@ -283,6 +366,14 @@ export function registerPendingArrCommand(
         markSettled: () => deleteEntry(scope, backend, key, entry),
         markUnsettled: () => {
             if (!stillPresent()) return;
+            if (entry.commandId === undefined) {
+                // Without a server-assigned command id, an immediately empty
+                // `/command` list cannot distinguish a fast finish from a
+                // command still entering the queue, so retain the grace window.
+                entry.state = 'ambiguous_post';
+                entry.graceUntil = performance.now() + AMBIGUOUS_POST_GRACE_MS;
+                return;
+            }
             entry.state = 'unsettled';
             entry.graceUntil = undefined;
         },
@@ -294,49 +385,62 @@ export function registerPendingArrCommand(
     };
 }
 
+function pendingActiveError(entry: PendingEntry, serviceLabel?: string): ServiceError {
+    const svc = serviceLabel ?? entry.service;
+    const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
+    return new ServiceError(
+        'UpstreamError',
+        svc,
+        `${svc} still has a ${entry.commandName} command${idPart} queued or running for ${entry.kind} ${entry.itemId}`,
+        {
+            remedy: `Wait for ${entry.commandName}${idPart} to finish (get_stack_health's \`commands\` shows when it ends), then try again.`
+        }
+    );
+}
+
+function pendingUnknownError(entry: PendingEntry, serviceLabel?: string): ServiceError {
+    const svc = serviceLabel ?? entry.service;
+    const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
+    return new ServiceError(
+        'UpstreamError',
+        svc,
+        `${svc} queued a ${entry.commandName} command${idPart} for ${entry.kind} ${entry.itemId}, and arr-mcp could not confirm whether it has finished`,
+        {
+            remedy: `Check get_stack_health's \`commands\` on ${svc} to make sure ${entry.commandName}${idPart} has finished, then try again.`
+        }
+    );
+}
+
 async function verifyEntriesClear(
     scope: object,
     owner: object,
     backend: string,
     key: string,
     entries: Set<PendingEntry>,
-    serviceLabel?: string
+    serviceLabel?: string,
+    prefetchedRows?: readonly RawCommandRow[]
 ): Promise<void> {
+    const list = [...entries];
+    for (const entry of list) {
+        if (entry.state === 'active') throw pendingActiveError(entry, serviceLabel);
+    }
+
     const liveHttp = httpByOwner.get(owner);
-    for (const entry of [...entries]) {
-        const svc = serviceLabel ?? entry.service;
-        const activeError = () => {
-            const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
-            return new ServiceError(
-                'UpstreamError',
-                svc,
-                `${svc} still has a ${entry.commandName} command${idPart} queued or running for ${entry.kind} ${entry.itemId}`,
-                {
-                    remedy: `Wait for ${entry.commandName}${idPart} to finish (get_stack_health's \`commands\` shows when it ends), then try again.`
-                }
-            );
-        };
-        const unknownError = () => {
-            const idPart = entry.commandId === undefined ? '' : ` (command ${entry.commandId})`;
-            return new ServiceError(
-                'UpstreamError',
-                svc,
-                `${svc} queued a ${entry.commandName} command${idPart} for ${entry.kind} ${entry.itemId}, and arr-mcp could not confirm whether it has finished`,
-                {
-                    remedy: `Check get_stack_health's \`commands\` on ${svc} to make sure ${entry.commandName}${idPart} has finished, then try again.`
-                }
-            );
-        };
+    const batchRows =
+        prefetchedRows ??
+        (list.length > 1 ? await fetchCommandList(liveHttp ?? list[0]!.http) : undefined);
 
-        if (entry.state === 'active') throw activeError();
-
-        const probe = await probeLiveCommand(
-            liveHttp ?? entry.http,
-            entry.kind,
-            entry.itemId,
-            entry.commandName,
-            entry.commandId
-        );
+    for (const entry of list) {
+        const probe =
+            batchRows !== undefined
+                ? probeFromCommandList(batchRows, entry.kind, entry.itemId, entry.commandName, entry.commandId)
+                : await probeLiveCommand(
+                      liveHttp ?? entry.http,
+                      entry.kind,
+                      entry.itemId,
+                      entry.commandName,
+                      entry.commandId
+                  );
 
         if (probe.state === 'active') {
             if (entry.state === 'ambiguous_post' && probe.matchedId !== undefined) {
@@ -345,7 +449,7 @@ async function verifyEntriesClear(
                 entry.state = 'unsettled';
                 entry.graceUntil = undefined;
             }
-            throw activeError();
+            throw pendingActiveError(entry, serviceLabel);
         }
 
         if (probe.state === 'settled') {
@@ -353,13 +457,13 @@ async function verifyEntriesClear(
                 // Do not drop an ambiguous POST on an empty `/command` list before the
                 // acceptance grace window has passed: the request may still be reaching
                 // the server's queue.
-                throw unknownError();
+                throw pendingUnknownError(entry, serviceLabel);
             }
             deleteEntry(scope, backend, key, entry);
             continue;
         }
 
-        throw unknownError();
+        throw pendingUnknownError(entry, serviceLabel);
     }
 }
 
@@ -388,8 +492,25 @@ export async function assertNoPendingArrCommandsForBackend(owner: object, servic
     const table = pendingByScope.get(scope)?.get(backend);
     if (table === undefined || table.size === 0) return;
 
-    for (const [key, entries] of [...table.entries()]) {
+    const snapshot = [...table.entries()].filter(([, entries]) => entries.size > 0);
+    let probeCount = 0;
+    let firstHttp: ServiceHttp | undefined;
+    for (const [, entries] of snapshot) {
+        for (const entry of entries) {
+            if (entry.state === 'active') throw pendingActiveError(entry, service);
+            probeCount += 1;
+            firstHttp ??= entry.http;
+        }
+    }
+    if (probeCount === 0) return;
+
+    const batchRows =
+        probeCount > 1 && firstHttp !== undefined
+            ? await fetchCommandList(httpByOwner.get(owner) ?? firstHttp)
+            : undefined;
+
+    for (const [key, entries] of snapshot) {
         if (entries.size === 0) continue;
-        await verifyEntriesClear(scope, owner, backend, key, entries, service);
+        await verifyEntriesClear(scope, owner, backend, key, entries, service, batchRows);
     }
 }

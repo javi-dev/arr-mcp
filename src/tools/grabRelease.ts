@@ -20,7 +20,14 @@ import {
     type ReleaseSearchCapable,
     type ServiceAdapter
 } from '../services/types.ts';
-import { arrReleaseScopeKey, beginArrGrab, RELEASE_SEARCH_TIMEOUT_MS, runWithReleaseSearchSignal } from '../services/arrRelease.ts';
+import { isAmbiguousTransportError } from '../services/arrCommandGuard.ts';
+import {
+    arrReleaseScopeKey,
+    beginArrGrab,
+    recordAmbiguousArrGrab,
+    RELEASE_SEARCH_TIMEOUT_MS,
+    runWithReleaseSearchSignal
+} from '../services/arrRelease.ts';
 import { arrSubject, CROSS_CHECK_BUDGET_MS } from './crossChecks.ts';
 import { registerWriteTool, type WriteContext, type WritePlan } from './write.ts';
 import { TIMED_OUT, withTimeout } from '../core/timeout.ts';
@@ -436,6 +443,16 @@ export function registerGrabRelease(
                     `another release search on ${adapter.id} ended without a definitive response and may still be writing the release cache`,
                     ' once that search window has passed'
                 );
+            const ambiguousGrabError = (): Error =>
+                ctx.unspent(
+                    `a release grab on ${adapter.id} ended without a definitive response and may still be reading the release cache`,
+                    ' once that grab window has passed'
+                );
+            const ambiguityError = (targetScope: string): Error | undefined => {
+                if (guard.hasAmbiguousGrab(targetScope)) return ambiguousGrabError();
+                if (guard.hasAmbiguousSearch(targetScope)) return ambiguousError();
+                return undefined;
+            };
 
             // Compute scope upfront when possible so an open ambiguity window
             // refuses immediately without spending a 120s indexer sweep first.
@@ -451,8 +468,9 @@ export function registerGrabRelease(
 
             return runWithReleaseSearchSignal(ctx.signal, async () => {
                 try {
-                    if (initialScope !== undefined && guard.hasAmbiguousSearch(initialScope)) {
-                        throw ambiguousError();
+                    if (initialScope !== undefined) {
+                        const blocked = ambiguityError(initialScope);
+                        if (blocked !== undefined) throw blocked;
                     }
                     let prepared = await buildGrabPlan(args);
                     if (ctx.signal?.aborted === true) {
@@ -466,8 +484,9 @@ export function registerGrabRelease(
                             ...(args.episode === undefined ? {} : { episode: args.episode }),
                             ...(args.album === undefined ? {} : { album: args.album })
                         });
-                    if (guard.hasAmbiguousSearch(scope)) {
-                        throw ambiguousError();
+                    {
+                        const blocked = ambiguityError(scope);
+                        if (blocked !== undefined) throw blocked;
                     }
 
                     const needsRefresh = (): boolean => {
@@ -482,9 +501,8 @@ export function registerGrabRelease(
 
                     const drainAndRefresh = async (): Promise<void> => {
                         const exclusive = await guard.withExclusive(scope, ctx.signal, async () => {
-                            if (guard.hasAmbiguousSearch(scope)) {
-                                throw ambiguousError();
-                            }
+                            const blocked = ambiguityError(scope);
+                            if (blocked !== undefined) throw blocked;
                             if (needsRefresh()) {
                                 // Another search for a different item may have overwritten
                                 // this release in the *arr cache. Re-run the search
@@ -514,27 +532,31 @@ export function registerGrabRelease(
                     // non-blockingly only across token check + `POST /release`.
                     const turn = await guard.withGrabTurn(ctx.signal, async () => {
                         for (let attempt = 0; attempt <= MAX_LANE_RETRIES; attempt++) {
-                            if (guard.hasAmbiguousSearch(scope)) {
-                                throw ambiguousError();
+                            {
+                                const blocked = ambiguityError(scope);
+                                if (blocked !== undefined) throw blocked;
                             }
                             if (attempt > 0 || guard.hasOtherActiveSearches(scope) || needsRefresh()) {
                                 await drainAndRefresh();
                             }
-                            if (guard.hasAmbiguousSearch(scope)) {
-                                throw ambiguousError();
+                            {
+                                const blocked = ambiguityError(scope);
+                                if (blocked !== undefined) throw blocked;
                             }
 
                             const entered = await ctx.enter(prepared, () => {
-                                if (guard.hasAmbiguousSearch(scope)) {
-                                    return { ok: false, error: ambiguousError() };
+                                const preBlocked = ambiguityError(scope);
+                                if (preBlocked !== undefined) {
+                                    return { ok: false, error: preBlocked };
                                 }
                                 const releaseExclusive = guard.tryAcquireExclusive(scope);
                                 if (releaseExclusive === undefined) {
                                     return { ok: false, retry: true };
                                 }
-                                if (guard.hasAmbiguousSearch(scope)) {
+                                const postBlocked = ambiguityError(scope);
+                                if (postBlocked !== undefined) {
                                     releaseExclusive();
-                                    return { ok: false, error: ambiguousError() };
+                                    return { ok: false, error: postBlocked };
                                 }
                                 if (needsRefresh()) {
                                     releaseExclusive();
@@ -597,7 +619,23 @@ export function registerGrabRelease(
             }
 
             const adapter = findAdapter(adapters, service, instance);
-            await adapter.grabRelease({ guid: chosenGuid, indexerId: chosenIndexer });
+            try {
+                await adapter.grabRelease({ guid: chosenGuid, indexerId: chosenIndexer });
+            } catch (err) {
+                if (isArrReleaseService(adapter.type) && isAmbiguousTransportError(err)) {
+                    const planId = plan.args?.id;
+                    if (typeof planId === 'string') {
+                        const scope = arrReleaseScopeKey(adapter.type, {
+                            id: planId,
+                            ...(typeof plan.args?.season === 'number' ? { season: plan.args.season } : {}),
+                            ...(typeof plan.args?.episode === 'string' ? { episode: plan.args.episode } : {}),
+                            ...(typeof plan.args?.album === 'string' ? { album: plan.args.album } : {})
+                        });
+                        recordAmbiguousArrGrab(adapter.backendKey ?? adapter.id, scope);
+                    }
+                }
+                throw err;
+            }
             return { grabbed: releaseTarget(adapter.id, chosenGuid) };
         }
     });

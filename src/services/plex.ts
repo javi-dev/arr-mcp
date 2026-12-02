@@ -935,7 +935,14 @@ export class PlexAdapter
         } catch (err) {
             const kind = err instanceof ServiceError && KEPT_STEP_KINDS.has(err.kind) ? err.kind : 'UpstreamError';
             const detail = err instanceof ServiceError ? err.detail : String(err);
-            throw new ServiceError(kind, this.id, `the ${name} step failed: ${detail}`, { cause: err, remedy });
+            throw new ServiceError(kind, this.id, `the ${name} step failed: ${detail}`, {
+                cause: err,
+                remedy,
+                ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                ...(err instanceof ServiceError && err.preflight !== undefined ? { preflight: err.preflight } : {}),
+                ...(err instanceof ServiceError && err.ambiguous !== undefined ? { ambiguous: err.ambiguous } : {}),
+                ...(err instanceof ServiceError && err.reason !== undefined ? { reason: err.reason } : {})
+            });
         }
     }
 

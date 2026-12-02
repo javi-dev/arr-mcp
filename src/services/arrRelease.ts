@@ -54,6 +54,8 @@ type ReleaseCacheState = {
     unknownWrites: Map<string, number>;
     /** Scope query -> monotonic `performance.now()` deadline until which an ambiguously failed search may still be running. */
     ambiguousUntil: Map<string, number>;
+    /** Scope query -> monotonic `performance.now()` deadline until which an ambiguously failed grab POST may still read the cache. */
+    ambiguousGrabUntil: Map<string, number>;
 };
 
 /**
@@ -95,7 +97,8 @@ function getReleaseCache(cacheKey: string): ReleaseCacheState {
             pendingGrabs: new Map(),
             writes: new Map(),
             unknownWrites: new Map(),
-            ambiguousUntil: new Map()
+            ambiguousUntil: new Map(),
+            ambiguousGrabUntil: new Map()
         };
         releaseCaches.set(cacheKey, state);
     }
@@ -129,6 +132,42 @@ function pruneExpiredAmbiguous(state: ReleaseCacheState, now = performance.now()
     for (const [scope, until] of state.ambiguousUntil) {
         if (until <= now) state.ambiguousUntil.delete(scope);
     }
+    for (const [scope, until] of state.ambiguousGrabUntil) {
+        if (until <= now) state.ambiguousGrabUntil.delete(scope);
+    }
+}
+
+function hasOtherAmbiguousGrab(state: ReleaseCacheState, scope: string, now = performance.now()): boolean {
+    pruneExpiredAmbiguous(state, now);
+    for (const [grabScope, until] of state.ambiguousGrabUntil) {
+        if (grabScope !== scope && until > now) return true;
+    }
+    return false;
+}
+
+function ambiguousGrabBlocksSearchError(service: string): ServiceError {
+    return new ServiceError(
+        'UpstreamError',
+        service,
+        `a release grab on ${service} ended without a definitive response and may still read the release cache`,
+        {
+            remedy: `Wait for that grab window on ${service} to clear before searching releases for a different item.`,
+            preflight: true
+        }
+    );
+}
+
+/**
+ * Records that a `POST /release` grab for `scope` ended with an ambiguous
+ * transport error (timeout, socket drop, or gateway 502/504). While the
+ * delayed POST may still read the *arr's release cache, searches for other
+ * scopes are refused so they cannot overwrite the cached release target.
+ */
+export function recordAmbiguousArrGrab(cacheKey: string, scope: string): void {
+    const state = getReleaseCache(cacheKey);
+    const until = performance.now() + RELEASE_SEARCH_TIMEOUT_MS;
+    const prev = state.ambiguousGrabUntil.get(scope) ?? 0;
+    if (until > prev) state.ambiguousGrabUntil.set(scope, until);
 }
 
 function cleanupReleaseCache(cacheKey: string, state: ReleaseCacheState): void {
@@ -144,7 +183,8 @@ function cleanupReleaseCache(cacheKey: string, state: ReleaseCacheState): void {
         !state.grabTurnActive &&
         state.grabTurnWaiters.length === 0 &&
         state.pendingGrabs.size === 0 &&
-        state.ambiguousUntil.size === 0
+        state.ambiguousUntil.size === 0 &&
+        state.ambiguousGrabUntil.size === 0
     ) {
         releaseCaches.delete(cacheKey);
     }
@@ -213,6 +253,10 @@ async function acquireSharedSearch(cacheKey: string, service: string, scope: str
     }
 
     const state = getReleaseCache(cacheKey);
+    if (hasOtherAmbiguousGrab(state, scope)) {
+        cleanupReleaseCache(cacheKey, state);
+        throw ambiguousGrabBlocksSearchError(service);
+    }
     if (!state.exclusive && state.waiters.length === 0) {
         incrementActiveScope(state, scope);
         return state;
@@ -263,6 +307,10 @@ async function acquireSharedSearch(cacheKey: string, service: string, scope: str
             { remedy: 'Wait for the active grab to finish, then try again.', preflight: true }
         );
     }
+    if (hasOtherAmbiguousGrab(state, scope)) {
+        releaseSharedSearch(cacheKey, state, scope);
+        throw ambiguousGrabBlocksSearchError(service);
+    }
     return state;
 }
 
@@ -302,6 +350,8 @@ type ArrGrabGuard = {
     hasOtherActiveSearches: (scope: string) => boolean;
     /** True if a search for a different scope ended ambiguously and may still be executing on the server. */
     hasAmbiguousSearch: (scope: string) => boolean;
+    /** True if a grab POST for a different scope ended ambiguously and may still read the release cache. */
+    hasAmbiguousGrab: (scope: string) => boolean;
     /** True if any search for a different scope may have written `(indexerId, guid)` after this grab's latest search started. */
     wasOverwritten: (scope: string, indexerId: number, guid: string) => boolean;
     /** Advances this grab's baseline seq right before an exclusive re-search so older overwrites are cleared. */
@@ -338,6 +388,8 @@ export function beginArrGrab(cacheKey: string): ArrGrabGuard {
         return false;
     };
 
+    const hasAmbiguousGrab = (scope: string): boolean => hasOtherAmbiguousGrab(state, scope);
+
     const wasOverwritten = (scope: string, indexerId: number, guid: string): boolean => {
         for (const [otherScope, failedSeq] of state.unknownWrites) {
             if (otherScope !== scope && failedSeq > startSeq) return true;
@@ -358,7 +410,7 @@ export function beginArrGrab(cacheKey: string): ArrGrabGuard {
     };
 
     const tryAcquireExclusive = (scope: string): (() => void) | undefined => {
-        if (state.exclusive || hasOtherActiveSearches(state, scope)) return undefined;
+        if (state.exclusive || hasOtherActiveSearches(state, scope) || state.waiters.length > 0) return undefined;
         state.exclusive = true;
         let released = false;
         return () => {
@@ -478,6 +530,7 @@ export function beginArrGrab(cacheKey: string): ArrGrabGuard {
         tryAcquireExclusive,
         hasOtherActiveSearches: hasOtherActive,
         hasAmbiguousSearch,
+        hasAmbiguousGrab,
         wasOverwritten,
         markRefreshed,
         finish
@@ -573,6 +626,9 @@ async function readReleases(http: ServiceHttp, service: string, query: string): 
     const cacheKey = http.endpointKey;
     const ownsExclusive = exclusiveHolder.getStore() === cacheKey;
     const state = ownsExclusive ? getReleaseCache(cacheKey) : await acquireSharedSearch(cacheKey, service, query);
+    if (ownsExclusive && hasOtherAmbiguousGrab(state, query)) {
+        throw ambiguousGrabBlocksSearchError(service);
+    }
     const signal = searchSignalStorage.getStore();
     const startedAt = performance.now();
 
@@ -695,10 +751,11 @@ export async function grabLidarrRelease(
     try {
         await grabArrRelease(http, opts, RELEASE_SEARCH_TIMEOUT_MS);
     } catch (err) {
-        if (err instanceof ServiceError && err.kind === 'Timeout') {
+        if (err instanceof ServiceError && err.kind === 'Timeout' && err.preflight !== true) {
             throw new ServiceError('Timeout', service, err.detail, {
                 remedy: `The grab may still have gone through: ${service} answers only after handing the release to the download client. Check get_queue or get_history before grabbing again, or it may download twice.`,
-                cause: err
+                cause: err,
+                ...(err.ambiguous === undefined ? {} : { ambiguous: err.ambiguous })
             });
         }
         throw err;

@@ -647,7 +647,8 @@ function scrubbedError(err: unknown): unknown {
             ...(err.cause === undefined ? {} : { cause: err.cause }),
             ...(err.reason === undefined ? {} : { reason: err.reason }),
             ...(err.status === undefined ? {} : { status: err.status }),
-            ...(err.preflight === undefined ? {} : { preflight: err.preflight })
+            ...(err.preflight === undefined ? {} : { preflight: err.preflight }),
+            ...(err.ambiguous === undefined ? {} : { ambiguous: err.ambiguous })
         });
         // The original's frames, so a log still shows where it was thrown.
         const stack = restacked(err.stack, err.message, rebuilt.message);

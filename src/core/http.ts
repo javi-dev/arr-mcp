@@ -536,7 +536,9 @@ export class ServiceHttp {
             } catch (err) {
                 if (signal.aborted) throw classifyFetchError(signal.reason, this.#id, safeUrl(target));
                 throw new ServiceError('UpstreamError', this.#id, `could not read the response from ${target.pathname}`, {
-                    cause: err
+                    cause: err,
+                    status: response.status,
+                    ambiguous: true
                 });
             }
         }
@@ -546,7 +548,9 @@ export class ServiceHttp {
         } catch (err) {
             if (signal.aborted) throw classifyFetchError(signal.reason, this.#id, safeUrl(target));
             throw new ServiceError('UpstreamError', this.#id, `response from ${target.pathname} was not valid JSON`, {
-                cause: err
+                cause: err,
+                status: response.status,
+                ambiguous: true
             });
         }
     }
