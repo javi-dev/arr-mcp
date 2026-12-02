@@ -479,7 +479,13 @@ function findSchemeBeforeColon(
     // letter belong to the surrounding text (e.g. `1.5http://host:1/key`).
     while (start < schemeEnd && !isAlpha(text[start]!)) start += 1;
     if (start === schemeEnd) return null;
-    return { start, scheme: text.slice(start, schemeEnd).toLowerCase() };
+    const scheme = text.slice(start, schemeEnd).toLowerCase();
+    // Preserve unanchored `magnet:?` detection when adjacent to scheme characters
+    // (e.g. `download-magnet:?xt=...`, `link+magnet:?xt=...`).
+    if (!isStandardSeparator && scheme.length > 6 && scheme.endsWith('magnet')) {
+        return { start: schemeEnd - 6, scheme: 'magnet' };
+    }
+    return { start, scheme };
 }
 
 /**

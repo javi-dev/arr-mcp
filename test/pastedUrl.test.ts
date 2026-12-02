@@ -14,6 +14,7 @@ describe('shownValue', () => {
         `udp://tracker.example:80/${PASSKEY}`,
         `magnet:?xt=urn:btih:abc&tr=${PASSKEY}`,
         `magnet://example.test/?token=${PASSKEY}`,
+        `download-magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Fexample.test%2F${PASSKEY}`,
         // #17: WHATWG special-scheme spellings without ://
         `https:/host/${PASSKEY}`,
         `https:\\\\host\\${PASSKEY}`,
@@ -356,6 +357,10 @@ describe('scrubUrls', () => {
         ['Fetch failed for "https://example.test/\u00a0\texample-key" while processing', 'Fetch failed for "https://example.test/..." while processing'],
         ['Fetch failed for "https://example.test/\u00a0example-key" while processing', 'Fetch failed for "https://example.test/..." while processing'],
         [`magnet://example.test/?token=${PASSKEY}`, 'magnet://example.test/...'],
+        [
+            `download-magnet:?xt=urn:btih:abc&tr=https%3A%2F%2Fexample.test%2F${PASSKEY}`,
+            'download-(a magnet link, left out)'
+        ],
         ['https://tracker.example/d41d8cd\n98f00b2\n04e9800.torrent', 'https://tracker.example/...'],
         ['https://tracker.example/d41d8cd\t98f00b2\t04e9800-dl', 'https://tracker.example/...'],
         ['https://d41d8cd\t98f00b2\t04e9800.tracker.example', 'https://***.tracker.example/...'],
