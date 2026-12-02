@@ -271,7 +271,7 @@ export async function buildGetProfileIssues(
                     ...subsetFindings(profile, data.formats),
                     ...languagePreferenceFindings(profile, data.formats),
                     ...dialectFindings(profile, data.formats, languages),
-                    ...downgradeRiskFindings(profile, data.formats, service)
+                    ...downgradeRiskFindings(profile, data.formats, service, adapter.id)
                 ];
                 for (const { change, ...f } of findings) {
                     if (change !== undefined && (f.kind === 'unreachable_floor' || f.kind === 'knife_edge_floor')) {
@@ -287,7 +287,7 @@ export async function buildGetProfileIssues(
                 }
             }
 
-            if ((service === 'radarr' || service === 'sonarr') && hasHistory(adapter)) {
+            if ((service === 'radarr' || service === 'sonarr') && hasHistory(adapter) && (wanted === undefined || profiles.length > 0)) {
                 try {
                     const read = await adapter.readHistory({ want: HISTORY_SCAN_LIMIT });
                     const entries = Array.isArray(read) ? read : read.items;
@@ -313,9 +313,16 @@ export async function buildGetProfileIssues(
                                 logger.warn({ service: adapter.id, err }, 'library read failed during downgrade check; continuing without item profiles');
                             }
                         }
-                        const downgrades = historyDowngradeFindings(pairs, data.profiles, profileByMediaId);
+                        const downgrades = historyDowngradeFindings(
+                            pairs,
+                            data.profiles,
+                            data.formats,
+                            profileByMediaId,
+                            service,
+                            adapter.id
+                        );
                         for (const dg of downgrades) {
-                            if (wanted !== undefined && dg.profile?.toLowerCase() !== wanted) continue;
+                            if (wanted !== undefined && dg.rawProfile?.toLowerCase() !== wanted) continue;
                             items.push({
                                 service,
                                 ...(adapter.instance === undefined ? {} : { instance: adapter.instance }),
@@ -402,7 +409,14 @@ const summarizeProfileIssues = (result: GetProfileIssuesResult, arrInstanceCount
     const arrDegraded = result.degraded.filter(id => id !== 'profilarr' && !id.includes(':'));
     if (arrDegraded.length > 0 && arrDegraded.length === arrInstanceCount)
         return withNote(`${arrDegraded.join(', ')} could not be reached; no profile diagnostics available.`);
-    const counts = `${result.returned} of ${result.total} issue(s) found${result.degraded.length > 0 ? `. ${result.degraded.join(', ')} could not be reached` : ''}.`;
+    const unreachable = result.degraded.filter(id => !id.endsWith(':history'));
+    const historyDegraded = result.degraded
+        .filter(id => id.endsWith(':history'))
+        .map(id => id.slice(0, -':history'.length));
+    const tails: string[] = [];
+    if (unreachable.length > 0) tails.push(`${unreachable.join(', ')} could not be reached`);
+    if (historyDegraded.length > 0) tails.push(`recent history could not be read for ${historyDegraded.join(', ')}`);
+    const counts = `${result.returned} of ${result.total} issue(s) found${tails.length > 0 ? `. ${tails.join('; ')}` : ''}.`;
     return withNote(counts);
 };
 

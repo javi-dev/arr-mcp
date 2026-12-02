@@ -1428,7 +1428,19 @@ they are fetched from the Sonarr that manages the series, using
 read that fails leaves the merged record intact and omits them.
 
 `get_media_details` carries `seasons` at every detail level, on both of its
-forms, and `monitored` means the same thing on both.
+forms, and `monitored` means the same thing on both. Both forms also expose the
+assigned quality profile (`acquisition.qualityProfileId` and
+`acquisition.qualityProfile` on the merged record, `qualityProfileId` and
+`qualityProfile` on the raw *arr view, and `profile:` in the text line).
+
+On Radarr, a movie with a file also carries `customFormats` (fenced) and
+`customFormatScore` on the raw `service` plus `id` view, and on the merged
+title view at `detail: "full"`. When Radarr omits either field on the embedded
+`movieFile`, arr-mcp falls back to `/api/v3/moviefile/{id}` (not yet verified
+live; see [writes.md](writes.md#not-yet-run-against-a-live-service)) and
+degrades silently if that read fails. On Sonarr and Whisparr, each episode row
+at `detail: "full"` also carries the episode file's `quality`, `customFormats`
+(fenced) and `customFormatScore` when reported.
 
 ### `lastPlayed`, and what its absence means
 
@@ -1503,8 +1515,10 @@ stream, so a file with six English tracks reaches them as
 and first-seen order kept, so the primary track stays first and `ger/eng` still
 means what it looks like. It does not give the number of streams.
 
-On Sonarr and Whisparr it needs a second read of episode files; if that read
-fails, only this field is lost. Unlike the free text beside it, the value is not
+On Sonarr and Whisparr it needs a second read of episode files, which also
+populates each episode row's `quality`, `customFormats` and `customFormatScore`;
+if that read fails, those file-level fields are omitted while the episode list
+itself stays intact. Unlike the free text beside it, `audioLanguages` is not
 fenced, so it can be matched against.
 
 ### What a cleanup service is about to do to it
@@ -2892,15 +2906,20 @@ Eight finding kinds, each carrying a `confidence`:
 | `subset_format_scored` | certain | A scored format matches a strict subset of the languages an unscored one does: the wider format would have scored and does not. |
 | `language_preferred_not_required` | likely | A language format is scored, but the other formats reach the minimum without it (or there is no minimum), so a release in any language still passes. |
 | `dialect_sibling_missing` | likely | A required format covers one half of a dialect pair (Dutch/Flemish, Portuguese/Brazilian, Spanish/Latino) but not the other, rejecting that half outright. |
-| `cf_downgrade_risk` | certain or likely | Quality grouping or negative custom format scores allow a lower quality or source (such as WEB-DL over Bluray, or Bluray encode over Remux) to outrank a higher one purely on custom format score. |
-| `cf_score_downgrade` | certain or likely | Recent Radarr or Sonarr history shows an `Upgrade` deletion paired with a subsequent import where custom format score rose while inherent quality or source dropped. Carries `downgrade` with both releases, qualities, sources and custom format scores. |
+| `cf_downgrade_risk` | certain or likely | Quality grouping or negative/differential custom format scores allow a lower quality or source (such as WEB-DL over Bluray, or Bluray encode over Remux) to outrank a higher one purely on custom format score. |
+| `cf_score_downgrade` | likely | Scans the newest 200 Radarr or Sonarr history rows per instance, pairing each import with its nearest preceding `Upgrade` deletion where custom format score rose while inherent quality or source dropped within the same quality tier under the current profile. Carries `downgrade` with both releases, qualities, sources and custom format scores. |
 | `profilarr_drift` | certain | Profilarr's saved profiles have drifted from what this Radarr/Sonarr instance currently holds. |
 
 **Unverified live** (Radarr): `cf_downgrade_risk` and `cf_score_downgrade` history downgrade scan, written from the OpenAPI spec and unit tests.
 **Unverified live** (Sonarr): `cf_downgrade_risk` and `cf_score_downgrade` history downgrade scan, written from the OpenAPI spec and unit tests.
 
-`certain` is arithmetic: the three findings above it follow from the scores
-alone. `likely` is a narrow heuristic, a judgement rather than a proof.
+`certain` follows directly from scores and structured rules (`unreachable_floor`,
+`knife_edge_floor`, `subset_format_scored`, `profilarr_drift`, and pure
+quality-spec `cf_downgrade_risk` cases). `likely` is heuristic evidence rather
+than a proof: `cf_score_downgrade` is always `likely` because Radarr and Sonarr
+recalculate history custom format scores against the current profile when read
+(rather than storing the score at upgrade time) and do not expose whether a
+PROPER/REPACK revision drove the swap.
 
 `profilarr_drift` is instance-scoped rather than tied to any one profile, so
 it is unaffected by the `profile` filter and carries no `profile` field.

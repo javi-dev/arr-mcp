@@ -369,6 +369,9 @@ function customFormatFact(score: number | undefined, formats: readonly string[] 
     if (score !== undefined && (score !== 0 || (formats !== undefined && formats.length > 0))) {
         return `CF score ${score}`;
     }
+    if (formats !== undefined && formats.length > 0) {
+        return `CF: ${formats.join(', ')}`;
+    }
     return undefined;
 }
 

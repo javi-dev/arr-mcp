@@ -249,6 +249,41 @@ describe('Issue #14: file custom formats and quality profile in get_media_detail
         const degraded = await buildGetMediaDetails([fallbackFail], { service: 'radarr', id: '42', detail: 'standard', limit: 50 });
         expect(degraded.qualityProfileId).toBe(4);
         expect(degraded).not.toHaveProperty('customFormatScore');
+
+        // When only one custom format field is null/missing, fallback still runs and never clobbers embedded fields with null.
+        const partialNull = new RadarrAdapter(
+            keyed(7878),
+            serving({
+                '/api/v3/movie/42': {
+                    id: 42,
+                    title: 'Example Movie',
+                    monitored: true,
+                    hasFile: true,
+                    qualityProfileId: 4,
+                    movieFile: {
+                        id: 902,
+                        size: 2_000,
+                        quality: { quality: { name: 'Bluray-1080p' } },
+                        mediaInfo: { audioLanguages: 'eng' },
+                        customFormats: [{ id: 1, name: 'AMZN' }],
+                        customFormatScore: null
+                    }
+                },
+                '/api/v3/moviefile/902': {
+                    id: 902,
+                    mediaInfo: null,
+                    quality: null,
+                    customFormats: [{ id: 1, name: 'AMZN' }],
+                    customFormatScore: 300
+                },
+                '/api/v3/qualityprofile': [{ id: 4, name: 'WEB-1080p' }],
+                '/api/v3/tag': []
+            })
+        );
+        const merged = await buildGetMediaDetails([partialNull], { service: 'radarr', id: '42', detail: 'standard', limit: 50 });
+        expect(merged.customFormatScore).toBe(300);
+        expect(merged.quality).toBe('Bluray-1080p');
+        expect(merged.audioLanguages).toBe('eng');
     });
 
     it('enriches merged movie details at detail: full with file custom formats and shows profile in recordLine on both forms', async () => {
@@ -557,7 +592,7 @@ describe('Issue #14: readArrProfileDiagnostics and get_instance_options full pro
             _registeredTools: Record<string, { handler: (a: Record<string, unknown>, e: object) => Promise<{ content: { text: string }[]; structuredContent: { note?: string; items: unknown[] } }> }>;
         })._registeredTools.get_instance_options!;
         const miss = await tool.handler({ profile: 'Nonexistent' }, {});
-        expect(miss.structuredContent.note).toContain('HD Bluray + WEB');
-        expect(miss.structuredContent.note).toContain('Ultra-HD');
+        expect(miss.structuredContent.note).toContain('<<untrusted:radarr.name>>HD Bluray + WEB<</>>');
+        expect(miss.structuredContent.note).toContain('<<untrusted:radarr.name>>Ultra-HD<</>>');
     });
 });

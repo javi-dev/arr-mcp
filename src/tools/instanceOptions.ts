@@ -179,6 +179,23 @@ function resolveCutoffName(
     return undefined;
 }
 
+function fenceConditionValue(value: unknown, service: string): unknown {
+    if (typeof value === 'string') {
+        return value === '' ? value : fenceText(value, { service, field: 'conditionField' });
+    }
+    if (Array.isArray(value)) {
+        return value.map(item => fenceConditionValue(item, service));
+    }
+    if (value !== null && typeof value === 'object') {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            out[k] = fenceConditionValue(v, service);
+        }
+        return out;
+    }
+    return value;
+}
+
 function mapFormatConditions(
     cf: ArrCustomFormat | undefined,
     languages: ReadonlyMap<number, string>,
@@ -195,10 +212,7 @@ function mapFormatConditions(
                 const lang = languages.get(f.value);
                 if (lang !== undefined) return { name: f.name, value: lang };
             }
-            if (typeof f.value === 'string' && f.value !== '') {
-                return { name: f.name, value: fenceText(f.value, { service, field: 'conditionField' }) };
-            }
-            return { name: f.name, value: f.value };
+            return { name: f.name, value: fenceConditionValue(f.value, service) };
         })
     }));
 }
@@ -271,7 +285,7 @@ export async function buildInstanceOptions(
                         adapter.listTags()
                     ]);
                     for (const p of diag.profiles) {
-                        if (p.name !== '') onProfileSeen?.(p.name);
+                        if (p.name !== '') onProfileSeen?.(fenceText(p.name, { service: adapter.id, field: 'name' }));
                     }
                     const formatsByName = new Map<string, ArrCustomFormat>(diag.formats.map(f => [f.name, f]));
                     const languages = new Map<number, string>(diag.languages.map((l: ArrLanguage) => [l.id, l.name]));
@@ -298,7 +312,7 @@ export async function buildInstanceOptions(
                     adapter.listTags()
                 ]);
                 for (const p of profiles) {
-                    if (p.name !== '') onProfileSeen?.(p.name);
+                    if (p.name !== '') onProfileSeen?.(p.display);
                 }
                 return [
                     {
@@ -328,7 +342,7 @@ const GetInstanceOptionsInput = toolInput({
     service: serviceOf(['radarr', 'sonarr', 'whisparr', 'lidarr']).optional(),
     instance: z.string().optional().describe(INSTANCE_PARAM_DESCRIPTION),
     detail: DetailSchema,
-    profile: z.string().min(1).optional().describe('Filter quality profiles by name or id; implies full profile details.'),
+    profile: z.string().trim().min(1).optional().describe('Filter quality profiles by name or id; implies full profile details.'),
     include_conditions: z.boolean().optional().describe('With `detail: "full"` or `profile`, include custom format conditions.')
 });
 

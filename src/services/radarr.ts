@@ -361,17 +361,31 @@ export class RadarrAdapter
         let file = embeddedFile;
         // Radarr embeds `movieFile` in `/api/v3/movie/{id}`, but live captures of
         // `/api/v3/movie` omit `customFormats` and `customFormatScore` on the embedded
-        // file. When they are absent and the file has an id, read `/api/v3/moviefile/{id}`
-        // and degrade silently on failure so details never fail over file scores.
+        // file. When either field is missing or null and the file has a positive id,
+        // read `/api/v3/moviefile/{id}` and merge without letting nulls clobber embedded
+        // fields; degrade silently on failure so details never fail over file scores.
+        const embeddedFormats = readCustomFormats(embeddedFile?.customFormats, this.id);
+        const embeddedScore = readCustomFormatScore(embeddedFile?.customFormatScore);
         if (
             embeddedFile !== undefined &&
             typeof embeddedFile.id === 'number' &&
-            embeddedFile.customFormats === undefined &&
-            embeddedFile.customFormatScore === undefined
+            embeddedFile.id > 0 &&
+            (embeddedFormats === undefined || embeddedScore === undefined)
         ) {
             try {
                 const fetched = await this.http.get<RawMovieFile>(`/api/v3/moviefile/${embeddedFile.id}`);
-                file = { ...embeddedFile, ...fetched };
+                file = {
+                    ...embeddedFile,
+                    ...(typeof fetched.size === 'number' ? { size: fetched.size } : {}),
+                    ...(fetched.quality !== undefined && fetched.quality !== null ? { quality: fetched.quality } : {}),
+                    ...(fetched.mediaInfo !== undefined && fetched.mediaInfo !== null ? { mediaInfo: fetched.mediaInfo } : {}),
+                    ...(fetched.customFormats !== undefined && fetched.customFormats !== null
+                        ? { customFormats: fetched.customFormats }
+                        : {}),
+                    ...(fetched.customFormatScore !== undefined && fetched.customFormatScore !== null
+                        ? { customFormatScore: fetched.customFormatScore }
+                        : {})
+                };
             } catch (err) {
                 logger.warn({ service: this.id, movieFileId: embeddedFile.id, err }, 'movie file read failed; answering without custom format details');
             }
@@ -379,7 +393,8 @@ export class RadarrAdapter
         const audioLanguages = readAudioLanguages(file?.mediaInfo ?? undefined);
         const customFormats = readCustomFormats(file?.customFormats, this.id);
         const customFormatScore = readCustomFormatScore(file?.customFormatScore);
-        const qualityName = typeof file?.quality?.quality?.name === 'string' ? file.quality.quality.name : undefined;
+        const rawQuality = file?.quality?.quality?.name;
+        const qualityName = typeof rawQuality === 'string' && rawQuality !== '' ? rawQuality : undefined;
         const qualityProfile = m.qualityProfileId === undefined ? undefined : profileNames.get(m.qualityProfileId);
 
         return {
