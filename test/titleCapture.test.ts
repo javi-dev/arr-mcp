@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ServiceId } from '../src/config/schema.ts';
-import { parseFileNumbering } from '../src/core/episodeMismatch.ts';
+import { findMismatches, parseFileNumbering } from '../src/core/episodeMismatch.ts';
 import { DELUGE_ENDPOINTS } from '../scripts/lib/delugeCapture.ts';
 import { synthesisePlexFilePaths } from '../scripts/lib/redact.ts';
 import {
@@ -348,6 +348,94 @@ describe('TitleScrubber cross-endpoint and cross-service consistency', () => {
             ]
         }) as { Items: Array<Record<string, unknown>> };
         expect(embyFilm.Items[0]?.Path).toBe('/media/movies/Title 3 (2020)/Title 3 (2020).mkv');
+
+        // Title-only episode mismatch (same S/E, disjoint titles) and shifted-season advisory
+        // both remain detectable by `findMismatches` after scrubbing, without false positives on agreeing episodes.
+        const rawTitleOnly = {
+            Items: [
+                {
+                    Id: 'ep-title-only',
+                    Type: 'Episode',
+                    SeriesId: 'ser-title',
+                    SeriesName: 'Sample Drama',
+                    Name: 'Amber Harbor',
+                    ParentIndexNumber: 1,
+                    IndexNumber: 1,
+                    Path: '/media/tv/Sample Drama/Season 01/Sample Drama - S01E01 - Cobalt Valley.mkv'
+                },
+                {
+                    Id: 'ep-agreeing',
+                    Type: 'Episode',
+                    SeriesId: 'ser-title',
+                    SeriesName: 'Sample Drama',
+                    Name: 'Silver Meadow',
+                    ParentIndexNumber: 1,
+                    IndexNumber: 2,
+                    Path: '/media/tv/Sample Drama/Season 01/Sample Drama - S01E02 - Silver Meadow.mkv'
+                }
+            ]
+        };
+        const toEpisodeRecords = (items: Array<Record<string, unknown>>) =>
+            items.map(item => ({
+                id: String(item.Id),
+                name: String(item.Name),
+                season: Number(item.ParentIndexNumber),
+                episode: Number(item.IndexNumber),
+                path: String(item.Path)
+            }));
+        expect(findMismatches(toEpisodeRecords(rawTitleOnly.Items)).map(m => ({ id: m.id, reasons: m.reasons }))).toEqual([
+            { id: 'ep-title-only', reasons: ['title'] }
+        ]);
+        const titleOnlyScrubber = createTitleScrubber();
+        const scrubbedTitleOnly = titleOnlyScrubber.scrub('jellyfin', 'show-episodes', rawTitleOnly) as {
+            Items: Array<Record<string, unknown>>;
+        };
+        expect(JSON.stringify(scrubbedTitleOnly)).not.toContain('Amber Harbor');
+        expect(JSON.stringify(scrubbedTitleOnly)).not.toContain('Cobalt Valley');
+        expect(JSON.stringify(scrubbedTitleOnly)).not.toContain('Silver Meadow');
+        expect(findMismatches(toEpisodeRecords(scrubbedTitleOnly.Items)).map(m => ({ id: m.id, reasons: m.reasons }))).toEqual([
+            { id: 'ep-title-only', reasons: ['title'] }
+        ]);
+        expect(titleOnlyScrubber.scrub('jellyfin', 'show-episodes', scrubbedTitleOnly)).toEqual(scrubbedTitleOnly);
+        expect(createTitleScrubber().scrub('jellyfin', 'show-episodes', scrubbedTitleOnly)).toEqual(scrubbedTitleOnly);
+
+        const rawShifted = {
+            Items: [
+                {
+                    Id: 'ep-shift-1',
+                    Type: 'Episode',
+                    SeriesId: 'ser-shift',
+                    SeriesName: 'Sample Shift Show',
+                    Name: 'Amber Harbor',
+                    ParentIndexNumber: 1,
+                    IndexNumber: 1,
+                    Path: '/media/tv/Sample Shift Show/Season 01/Sample Shift Show - S01E01 - Cobalt Valley.mkv'
+                },
+                {
+                    Id: 'ep-shift-2',
+                    Type: 'Episode',
+                    SeriesId: 'ser-shift',
+                    SeriesName: 'Sample Shift Show',
+                    Name: 'Cobalt Valley',
+                    ParentIndexNumber: 1,
+                    IndexNumber: 2,
+                    Path: '/media/tv/Sample Shift Show/Season 01/Sample Shift Show - S01E02 - Amber Harbor.mkv'
+                }
+            ]
+        };
+        const scrubbedShifted = createTitleScrubber().scrub('emby', 'show-episodes', rawShifted) as {
+            Items: Array<Record<string, unknown>>;
+        };
+        expect(
+            findMismatches(toEpisodeRecords(scrubbedShifted.Items)).map(m => ({
+                id: m.id,
+                reasons: m.reasons,
+                advisory: m.advisory
+            }))
+        ).toEqual([
+            { id: 'ep-shift-1', reasons: ['title'], advisory: 'shifted' },
+            { id: 'ep-shift-2', reasons: ['title'], advisory: 'shifted' }
+        ]);
     });
 
     it('scrubs Seerr knownFor, Sonarr extra fields & episodefile, queue statusMessages, SABnzbd warnings & nzb_name, Shelfmark magnets, Jellyfin/Emby logs, Prowlarr guids, and webhooks', () => {

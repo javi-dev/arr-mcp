@@ -18,6 +18,7 @@
  * intentionally per issue #37 so adapter contract joins stay intact.
  */
 import type { ServiceId } from '../../src/config/schema.ts';
+import { extractFileTitle, findMismatches } from '../../src/core/episodeMismatch.ts';
 import { anonymiseImages, ANONYMOUS_URL, isRow, type Row } from './redact.ts';
 import { parseTitleDenylist, type DenylistEntry } from './titleDenylist.ts';
 
@@ -42,6 +43,8 @@ const PLACEHOLDER_BY_KIND: Record<TitleKind, RegExp> = {
     author: /^Author ([1-9]\d*)$/,
     collection: /^Collection ([1-9]\d*)$/
 };
+const PLACEHOLDER_MISMATCH_EPISODE = /^Episode([1-9]\d*) Label\1$/;
+const mismatchEpisodeLabel = (n: number): string => `Episode${n} Label${n}`;
 
 const MEDIA_EXT_LIST =
     '(?:mkv|mp4|avi|mov|m4v|ts|m2ts|mpg|mpeg|vob|ogm|wmv|flv|webm|iso|nzb|rar|zip|7z|epub|pdf|mobi|azw3|cbz|cbr|m4b|flac|mp3|m4a|ogg|opus|wav|aac|alac|srt|ass|sub|idx|vtt|nfo)';
@@ -84,6 +87,7 @@ const PROTECTED_PLACEHOLDER_SOURCE = [
     'Series\\.Title\\.S\\d{1,4}E\\d{1,4}(?:-?E\\d{1,4})?\\.1080p\\.WEB-DL\\.x264-GROUP',
     'Scene\\.[1-9]\\d*(?:\\.Part[1-9]\\d*)?\\.1080p\\.WEB-DL\\.x264-GROUP',
     '(?:Title|Episode|Artist|Album|Track|Author|Collection|Indexer|Unmapped|Example Book|Example Movie|Example Series|Example Author|Example Library|Site|Scene|User|Device|Member|Person|Studio|Network|Comment|Fixture message|Health message|Status message) [1-9]\\d*',
+    'Episode[1-9]\\d* Label[1-9]\\d*',
     'Example\\.(?:Title|Grab)\\.[1-9]\\d*',
     'nzbget item [1-9]\\d*',
     'news[1-9]\\d*\\.example\\.test',
@@ -114,7 +118,7 @@ const DIAGNOSTIC_UNQUOTED_DIR_PATH = new RegExp(
 const SAFE_SYNTHETIC_ROOT_DIR =
     /^\/(?:media|library)\/(?:movies|tv|music|books|whisparr|library|nzbget)(?:-[1-9]\d*)?(?:\/(?:path|item))?$/i;
 const SAFE_SYNTHETIC_ENTITY_PATH = new RegExp(
-    `^\\/(?:media|library)\\/(?:movies|tv|music|books|whisparr|library|nzbget)(?:-[1-9]\\d*)?\\/(?:Title|Artist|Album|Track|Author|Unmapped|Site|Example Book|Fixture [A-Za-z]+) [1-9]\\d*(?: \\(\\d{4}\\))?(?:\\/(?:Season \\d{2,4}|Album [1-9]\\d*))?(?:\\/(?:(?:Title|Artist|Album|Track|Author|Site|Example Book|Fixture [A-Za-z]+) [1-9]\\d*(?: \\(\\d{4}\\))?(?: - S\\d{1,4}E\\d{1,4}(?:-?E\\d{1,4})?(?: - Episode [1-9]\\d*)?)?|01 - Track [1-9]\\d*|Title\\.[1-9]\\d*(?:\\.S\\d{1,4}(?:E\\d{1,4}(?:-?E\\d{1,4})?)?)?(?:\\.Part[1-9]\\d*)?(?:\\.(?:1080p\\.WEB-DL\\.x264-GROUP|FLAC-GROUP))?)(?:\\.${MEDIA_EXT_LIST})?)?$`,
+    `^\\/(?:media|library)\\/(?:movies|tv|music|books|whisparr|library|nzbget)(?:-[1-9]\\d*)?\\/(?:Title|Artist|Album|Track|Author|Unmapped|Site|Example Book|Fixture [A-Za-z]+) [1-9]\\d*(?: \\(\\d{4}\\))?(?:\\/(?:Season \\d{2,4}|Album [1-9]\\d*))?(?:\\/(?:(?:Title|Artist|Album|Track|Author|Site|Example Book|Fixture [A-Za-z]+) [1-9]\\d*(?: \\(\\d{4}\\))?(?: - S\\d{1,4}E\\d{1,4}(?:-?E\\d{1,4})?(?: - (?:Episode [1-9]\\d*|Episode[1-9]\\d* Label[1-9]\\d*))?)?|01 - Track [1-9]\\d*|Title\\.[1-9]\\d*(?:\\.S\\d{1,4}(?:E\\d{1,4}(?:-?E\\d{1,4})?)?)?(?:\\.Part[1-9]\\d*)?(?:\\.(?:1080p\\.WEB-DL\\.x264-GROUP|FLAC-GROUP))?)(?:\\.${MEDIA_EXT_LIST})?)?$`,
     'i'
 );
 const SAFE_SYNTHETIC_RELEASE_PATH = new RegExp(
@@ -272,19 +276,6 @@ const extractYearFromPath = (value: unknown): number | undefined => {
     if (match === null) return undefined;
     const yr = Number(match[1]);
     return yr >= 1900 && yr <= 2100 ? yr : undefined;
-};
-
-const extractEpisodeFileTitle = (value: unknown): string | undefined => {
-    if (typeof value !== 'string') return undefined;
-    const base = value.split(/[/\\]/).pop() ?? value;
-    const stem = base.replace(/\.[^./]+$/, '');
-    const codeMatch = lastRegexMatch(EPISODE_CODE_RANGE, stem);
-    if (codeMatch === null) return undefined;
-    const after = stem.slice(codeMatch.index + codeMatch[0].length).trim();
-    const dashMatch = /^-\s*(.+)$/.exec(after);
-    if (dashMatch === null) return undefined;
-    const candidate = dashMatch[1]!.replace(/\s*\[[^\]]*\]\s*$/, '').trim();
-    return candidate === '' ? undefined : candidate;
 };
 
 /** Splits a strong key like `tmdb:movie:603` into `[namespace, idValue, domain]`. */
@@ -470,6 +461,9 @@ export class TitleScrubber {
                 const match = PLACEHOLDER_BY_KIND[kind].exec(node);
                 if (match !== null) this.#pools[kind].taken.add(Number(match[1]));
             }
+            for (const mismatchMatch of node.matchAll(/\bEpisode([1-9]\d*) Label\1\b/g)) {
+                this.#pools.episode.taken.add(Number(mismatchMatch[1]));
+            }
             const relMatch = RELEASE_TITLE_PLACEHOLDER.exec(node);
             if (relMatch !== null) this.#pools.title.taken.add(Number(relMatch[1]));
             const slugMatch = PLACEHOLDER_SLUG.exec(node);
@@ -633,6 +627,9 @@ export class TitleScrubber {
             const direct = PLACEHOLDER_BY_KIND[kind].exec(trimmed);
             if (direct !== null) {
                 existingPlaceholder = Number(direct[1]);
+            } else if (kind === 'episode') {
+                const mismatch = PLACEHOLDER_MISMATCH_EPISODE.exec(trimmed);
+                if (mismatch !== null) existingPlaceholder = Number(mismatch[1]);
             } else if (kind === 'title') {
                 const rel = RELEASE_TITLE_PLACEHOLDER.exec(trimmed);
                 if (rel !== null) existingPlaceholder = Number(rel[1]);
@@ -705,7 +702,13 @@ export class TitleScrubber {
         if (!nonEmptyString(raw)) return;
         const trimmed = raw.trim();
         if (trimmed === placeholder) return;
-        if (RELEASE_TITLE_PLACEHOLDER.test(trimmed) || PLACEHOLDER_ALTERNATE.test(trimmed)) return;
+        if (
+            RELEASE_TITLE_PLACEHOLDER.test(trimmed) ||
+            PLACEHOLDER_ALTERNATE.test(trimmed) ||
+            PLACEHOLDER_MISMATCH_EPISODE.test(trimmed)
+        ) {
+            return;
+        }
         if (
             ALREADY_GENERIC_RELEASE.test(trimmed) ||
             ALREADY_WHISPARR_RELEASE.test(trimmed) ||
@@ -2573,7 +2576,8 @@ export class TitleScrubber {
             const seriesTitle = `Title ${seriesNum}`;
             slugNum = seriesNum;
             const epKeys = this.#mediaServerItemKeys(service, row, 'episode');
-            displayName = this.assignLabel('episode', row.Name, epKeys);
+            const epNum = this.assignNumber('episode', row.Name, epKeys);
+            displayName = `Episode ${epNum}`;
 
             // Preserve original file numbering (including multi-episode ranges like S03E06-E07)
             // so `episodeMismatch` evidence is never erased when path and metadata disagree.
@@ -2584,12 +2588,29 @@ export class TitleScrubber {
             const effectiveCode = pathCode ?? `S${metaSeason}E${metaEpisode}`;
             const pathSeason = /^S(\d{2,4})/i.exec(effectiveCode)?.[1] ?? metaSeason;
 
-            // Preserve whether the filename carried a distinct episode title from metadata `Name`.
-            const rawFileTitle = extractEpisodeFileTitle(rawPathOrFile);
+            // Preserve title-mismatch evidence evaluated by `src/core/episodeMismatch.ts`:
+            // when raw metadata `Name` and filename title disagree according to `findMismatches`,
+            // emit disjoint two-content-word synthetic labels (`EpisodeN LabelN`) so the mismatch
+            // detector still fires on the scrubbed fixture without retaining any real title words.
             let fileTitleLabel = displayName;
-            if (rawFileTitle !== undefined && nonEmptyString(row.Name)) {
-                if (normalizeText(rawFileTitle) !== normalizeText(row.Name)) {
-                    fileTitleLabel = this.assignLabel('episode', rawFileTitle);
+            if (typeof rawPathOrFile === 'string' && nonEmptyString(row.Name)) {
+                const rawMismatches = findMismatches([
+                    {
+                        id: String(row.Id ?? '0'),
+                        name: row.Name,
+                        ...(typeof row.ParentIndexNumber === 'number' ? { season: row.ParentIndexNumber } : {}),
+                        ...(typeof row.IndexNumber === 'number' ? { episode: row.IndexNumber } : {}),
+                        path: rawPathOrFile
+                    }
+                ]);
+                if (rawMismatches.some(m => m.reasons.includes('title'))) {
+                    const rawFileTitle = extractFileTitle(rawPathOrFile);
+                    const fileEpNum = this.assignNumber('episode', rawFileTitle);
+                    const distinctFileNum = fileEpNum === epNum ? this.assignNumber('episode', undefined) : fileEpNum;
+                    displayName = mismatchEpisodeLabel(epNum);
+                    fileTitleLabel = mismatchEpisodeLabel(distinctFileNum);
+                    this.#rememberRaw(row.Name, displayName, 'episode');
+                    if (rawFileTitle !== undefined) this.#rememberRaw(rawFileTitle, fileTitleLabel, 'episode');
                 }
             }
             const ext = extractExtension(rawPathOrFile) || '.mkv';

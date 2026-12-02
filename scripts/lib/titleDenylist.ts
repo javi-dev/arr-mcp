@@ -281,10 +281,38 @@ export async function loadExternalTitleDenylist(rawPath: string, repoRoot: strin
     return entries;
 }
 
+const PLAIN_SCHEMA_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const KEBAB_SCHEMA_KEY = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/;
+const YEAR_IN_KEY = /(?:19|20)\d{2}/;
+
+/**
+ * Fixed API schema keys are plain ASCII identifiers (e.g. `speed`, `slots`,
+ * `MediaStreams`, `download_speed`), lowercase kebab-case schema fields
+ * (e.g. Transmission's `alt-speed-down`, `speed-limit-down`), or HTTP response
+ * headers under `headers`. Dynamic keys that can carry titles either contain
+ * non-schema punctuation/spaces, a 4-digit year (e.g. `vela2021`, `speed-1994`),
+ * or a multi-word slug (e.g. `cobalt-horizon`).
+ */
+const isDynamicObjectKey = (propKey: string, parentKey: string | undefined): boolean => {
+    if (parentKey !== undefined && parentKey.toLowerCase() === 'headers') return false;
+    return !PLAIN_SCHEMA_KEY.test(propKey) || YEAR_IN_KEY.test(propKey);
+};
+
+const shouldMatchObjectKey = (propKey: string, entry: DenylistEntry): boolean => {
+    if (entry.tokens.length < 2 && entry.compact.length < 4) return false;
+    // Lowercase kebab-case keys like `alt-speed-down` are fixed schema keys in APIs
+    // such as Transmission; only match multi-word titles or year-tagged keys there.
+    if (entry.tokens.length < 2 && KEBAB_SCHEMA_KEY.test(propKey) && !YEAR_IN_KEY.test(propKey)) {
+        return false;
+    }
+    return true;
+};
+
 /**
  * Lightweight JSON token scanner that extracts every string value WITH its
  * enclosing object key, including values shadowed by duplicate object keys,
- * and recurses into nested JSON-encoded strings up to `MAX_JSON_DEPTH`.
+ * recurses into nested JSON-encoded strings up to `MAX_JSON_DEPTH`, and
+ * emits dynamic (non-schema) object keys.
  */
 function scanJsonTokens(rawJson: string, inheritedKey: string | undefined, out: ValueLeaf[], depth: number): boolean {
     if (depth > MAX_JSON_DEPTH) return false;
@@ -359,7 +387,9 @@ function scanJsonTokens(rawJson: string, inheritedKey: string | undefined, out: 
                 skipWs();
                 const propKey = readString();
                 if (propKey === undefined) return false;
-                out.push({ value: propKey, isObjectKey: true });
+                if (isDynamicObjectKey(propKey, key)) {
+                    out.push({ value: propKey, isObjectKey: true });
+                }
                 skipWs();
                 if (rawJson.charCodeAt(i) !== 0x3a) return false; // ':'
                 i += 1;
@@ -573,8 +603,7 @@ export function matchDenylistedLeaves(leaves: readonly ValueLeaf[], entries: rea
 
     const recordIfMatch = (leaf: ValueLeaf, variants: readonly PreparedVariant[], entry: DenylistEntry): void => {
         if (seen.has(entry.lineNumber)) return;
-        // For JSON object keys, require multi-token or >=4 char compact entries to avoid short schema-key collisions.
-        if (leaf.isObjectKey === true && entry.tokens.length < 2 && entry.compact.length < 4) return;
+        if (leaf.isObjectKey === true && !shouldMatchObjectKey(leaf.value, entry)) return;
         if (variants.some(v => matchesPreparedVariant(leaf, v, entry))) {
             seen.add(entry.lineNumber);
             matches.push({ lineNumber: entry.lineNumber });
@@ -616,7 +645,7 @@ export function matchDenylistedLeaves(leaves: readonly ValueLeaf[], entries: rea
                     const segHasDigit = /\d/.test(segCompact);
                     for (const entry of index.compactEntries) {
                         if (seen.has(entry.lineNumber) || tested.has(entry.lineNumber)) continue;
-                        if (leaf.isObjectKey === true && entry.tokens.length < 2 && entry.compact.length < 4) continue;
+                        if (leaf.isObjectKey === true && !shouldMatchObjectKey(leaf.value, entry)) continue;
                         // Single-token compact check only applies when glued to a year/suffix or on clean/path keys.
                         if (entry.tokens.length === 1 && !isCleanOrPath && !segHasDigit) continue;
                         if (segCompact.length < Math.min(entry.compact.length, 4)) continue;

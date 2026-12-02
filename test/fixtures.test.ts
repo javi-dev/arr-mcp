@@ -717,13 +717,14 @@ describe('the guard itself', () => {
                 'Sample Straße',
                 'Arcadia',
                 'Cobalt Horizon',
-                'Dune',
-                'Fast & Furious',
-                'The Lord of the Rings',
-                'Oceans Eleven'
+                'Vela',
+                'Swift & Bold',
+                'The Beacon of the Peaks',
+                'Bakers Eleven',
+                'Speed'
             ].join('\n')
         );
-        expect(entries.map(e => e.lineNumber)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        expect(entries.map(e => e.lineNumber)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
         expect(
             findDenylistedTitles(
@@ -753,34 +754,42 @@ describe('the guard itself', () => {
         expect(findDenylistedTitles('{"cleanTitle":"arcadia2024","cleanTitle":"title1"}', entries)).toEqual([{ lineNumber: 9 }]);
         expect(findDenylistedTitles('{"Sample Silver Horizon":{"id":1}}', entries)).toEqual([{ lineNumber: 3 }]);
         expect(findDenylistedTitles('{"cobalt-horizon":1}', entries)).toEqual([{ lineNumber: 10 }]);
-        expect(findDenylistedTitles('{"Arcadia":{"id":1}}', entries)).toEqual([{ lineNumber: 9 }]);
-        expect(findDenylistedTitles('{"Dune":{"id":1}}', entries)).toEqual([{ lineNumber: 11 }]);
-        expect(findDenylistedTitles('{"blob":"{\\"Dune\\":1}"}', entries)).toEqual([{ lineNumber: 11 }]);
+        expect(findDenylistedTitles('{"Speed (1994)":{"id":1}}', entries)).toEqual([{ lineNumber: 15 }]);
+        expect(findDenylistedTitles('{"blob":"{\\"Vela (2021)\\":1}"}', entries)).toEqual([{ lineNumber: 11 }]);
 
-        // Compact titles inside paths with spaces, glued years in free text (including 4-char titles like Dune),
+        // Compact titles inside paths with spaces, glued years in free text (including 4-char titles like Vela),
         // leading-article-dropped forms, Arr stop-word cleanTitle, multi-pass HTML entities & percent-encoding, &/and, apostrophes, and .form payloads.
         expect(findDenylistedTitles('{"path":"/media/CobaltHorizon (2024).mkv"}', entries)).toEqual([{ lineNumber: 10 }]);
         expect(findDenylistedTitles('{"note":"Imported Arcadia2024 successfully"}', entries)).toEqual([{ lineNumber: 9 }]);
-        expect(findDenylistedTitles('{"cleanTitle":"dune2021"}', entries)).toEqual([{ lineNumber: 11 }]);
-        expect(findDenylistedTitles('{"path":"/media/Dune2021.mkv"}', entries)).toEqual([{ lineNumber: 11 }]);
-        expect(findDenylistedTitles('{"dune2021":1}', entries)).toEqual([{ lineNumber: 11 }]);
-        expect(findDenylistedTitles('{"cleanTitle":"thelordrings"}', entries)).toEqual([{ lineNumber: 13 }]);
-        expect(findDenylistedTitles('{"title":"Lord of the Rings"}', entries)).toEqual([{ lineNumber: 13 }]);
-        expect(findDenylistedTitles('{"slug":"lord-of-the-rings"}', entries)).toEqual([{ lineNumber: 13 }]);
-        expect(findDenylistedTitles('{"cleanTitle":"lordoftherings"}', entries)).toEqual([{ lineNumber: 13 }]);
-        expect(findDenylistedTitles('{"sourceTitle":"Lord.of.the.Rings.2024.1080p"}', entries)).toEqual([{ lineNumber: 13 }]);
+        expect(findDenylistedTitles('{"cleanTitle":"vela2021"}', entries)).toEqual([{ lineNumber: 11 }]);
+        expect(findDenylistedTitles('{"path":"/media/Vela2021.mkv"}', entries)).toEqual([{ lineNumber: 11 }]);
+        expect(findDenylistedTitles('{"vela2021":1}', entries)).toEqual([{ lineNumber: 11 }]);
+        expect(findDenylistedTitles('{"cleanTitle":"thebeaconpeaks"}', entries)).toEqual([{ lineNumber: 13 }]);
+        expect(findDenylistedTitles('{"title":"Beacon of the Peaks"}', entries)).toEqual([{ lineNumber: 13 }]);
+        expect(findDenylistedTitles('{"slug":"beacon-of-the-peaks"}', entries)).toEqual([{ lineNumber: 13 }]);
+        expect(findDenylistedTitles('{"cleanTitle":"beaconofthepeaks"}', entries)).toEqual([{ lineNumber: 13 }]);
+        expect(findDenylistedTitles('{"sourceTitle":"Beacon.of.the.Peaks.2024.1080p"}', entries)).toEqual([{ lineNumber: 13 }]);
         expect(findDenylistedTitles('{"title":"Cobalt&#32;Horizon"}', entries)).toEqual([{ lineNumber: 10 }]);
-        expect(findDenylistedTitles('{"title":"Fast &amp; Furious"}', entries)).toEqual([{ lineNumber: 12 }]);
-        expect(findDenylistedTitles('{"title":"Fast &amp;amp; Furious"}', entries)).toEqual([{ lineNumber: 12 }]);
+        expect(findDenylistedTitles('{"title":"Swift &amp; Bold"}', entries)).toEqual([{ lineNumber: 12 }]);
+        expect(findDenylistedTitles('{"title":"Swift &amp;amp; Bold"}', entries)).toEqual([{ lineNumber: 12 }]);
         expect(findDenylistedTitles('{"url":"https://example.test/Cobalt%2525252520Horizon"}', entries)).toEqual([{ lineNumber: 10 }]);
-        expect(findDenylistedTitles('{"title":"Fast and Furious"}', entries)).toEqual([{ lineNumber: 12 }]);
-        expect(findDenylistedTitles('{"slug":"fast-and-furious"}', entries)).toEqual([{ lineNumber: 12 }]);
-        expect(findDenylistedTitles('{"title":"Ocean\'s Eleven"}', entries)).toEqual([{ lineNumber: 14 }]);
+        expect(findDenylistedTitles('{"title":"Swift and Bold"}', entries)).toEqual([{ lineNumber: 12 }]);
+        expect(findDenylistedTitles('{"slug":"swift-and-bold"}', entries)).toEqual([{ lineNumber: 12 }]);
+        expect(findDenylistedTitles('{"title":"Baker\'s Eleven"}', entries)).toEqual([{ lineNumber: 14 }]);
         expect(findDenylistedTitles('payload=Cobalt+Horizon&event=PlaybackStop', entries)).toEqual([{ lineNumber: 10 }]);
 
-        // Standard API keys and partial word overlaps are not flagged.
-        expect(findDenylistedTitles('{"arc":"archive","search":"searching","title":"Title 1"}', entries)).toEqual([]);
+        // Fixed schema keys (including single-word keys like `speed` in sabnzbd/queue.json,
+        // Transmission kebab-case keys like `alt-speed-down`, and HTTP headers) are not flagged
+        // by single-word titles, while dynamic year-tagged keys and values carrying those titles are caught.
+        expect(
+            findDenylistedTitles(
+                '{"arc":"archive","search":"searching","speed":"0","alt-speed-down":50,"slots":[],"headers":{"content-type":"application/json"},"title":"Title 1"}',
+                entries
+            )
+        ).toEqual([]);
+        expect(findDenylistedTitles('{"speed-1994":1}', entries)).toEqual([{ lineNumber: 15 }]);
         expect(findDenylistedTitles('{"title":"Arc"}', entries)).toEqual([{ lineNumber: 5 }]);
+        expect(findDenylistedTitles('{"title":"Speed"}', entries)).toEqual([{ lineNumber: 15 }]);
     });
 
     it('loads an external denylist file outside the repo and refuses in-repo paths (including ..name), symlinks into the repo, empty values, empty files, and missing files', async () => {
