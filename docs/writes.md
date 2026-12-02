@@ -49,7 +49,7 @@ write, and says which permission to enable.
 | `sync_database` | safe | `safe_write` |
 | `remove_blocklist_item` | safe | `safe_write` |
 | `mark_history_failed` | destructive | `destructive` |
-| `manage_tag` | safe; destructive for `delete` | `safe_write`; `destructive` for `delete` |
+| `manage_tag` | safe; destructive for `delete` | `safe_write`; `destructive` for `delete` (and for renaming legacy labels outside `^[a-z0-9-]+$`) |
 | `manage_indexer` | safe | `safe_write` |
 | `delete_indexer` | destructive | `destructive` |
 | `remove_queue_item` | destructive | `destructive` |
@@ -102,18 +102,20 @@ row. The preview checks `/config/downloadclient` and warns when Redownload
 Failed is on or cannot be determined, and binds the observed setting into the
 confirmation token so a change between preview and confirmation asks again.
 
-`manage_tag` spans both tiers. Creating tags (`create`) and renaming a tag
-(`rename`) need only `safe_write`: creating adds definitions without touching
-any item or rule, and renaming keeps every id-based reference attached and is
-reversed by renaming back. Deleting a tag (`delete`) needs `destructive`: it
-permanently removes the tag id, and recreating the same label later allocates a
-new id. Upstream Radarr, Sonarr and Lidarr (`TagService.Delete`) refuse
-deleting any tag still in use with HTTP 409, so `manage_tag` reads
-`/tag/detail`, refuses deletion in preview whenever any referencing item or
-rule is reported, and translates upstream 409 conflicts (for example Lidarr
-root-folder default tags omitted from `/tag/detail`, or concurrent assignments)
-into an actionable remedy. Both `rename` and `delete` bind the observed usage
-counts into the confirmation token.
+`manage_tag` spans both tiers. Creating tags (`create`) and renaming a standard
+tag (`rename`) need only `safe_write`: creating adds definitions without
+touching any item or rule, and renaming keeps every id-based reference attached
+and is reversed by renaming back. Renaming a legacy tag whose existing label is
+outside `^[a-z0-9-]+$` additionally requires `destructive` permission because
+current service validation may prevent restoring the original label. Deleting a
+tag (`delete`) needs `destructive`: it permanently removes the tag id, and
+recreating the same label later allocates a new id. Upstream Radarr, Sonarr and
+Lidarr (`TagService.Delete`) refuse deleting any tag still in use with HTTP 409,
+so `manage_tag` reads `/tag/detail`, refuses deletion in preview whenever any
+referencing item or rule is reported, and translates upstream 409 conflicts (for
+example Lidarr root-folder default tags omitted from `/tag/detail`, or
+concurrent assignments) into an actionable remedy. Both `rename` and `delete`
+bind the observed usage counts into the confirmation token.
 
 `fix_profile` is destructive because the profile decides what an instance
 grabs from then on, and the old minimum comes back only by editing it by hand;

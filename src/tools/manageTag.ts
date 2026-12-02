@@ -28,8 +28,11 @@ import { registerWriteTool, type WriteContext, type WritePlan } from './write.ts
  *
  * Tier boundary:
  * - `create` is safe: adds new tag definitions without touching any item or rule.
- * - `rename` is safe: updates the label on an existing tag id while keeping all
- *   referencing items and rules attached; reversible by renaming it back.
+ * - `rename` is safe for labels matching `^[a-z0-9-]+$`: updates the label on an
+ *   existing tag id while keeping all referencing items and rules attached, and
+ *   is reversible by renaming it back. Renaming a legacy label outside
+ *   `^[a-z0-9-]+$` additionally requires `destructive` permission in `planRename`
+ *   because restoring the original label may not be possible.
  * - `delete` is destructive: permanently removes the tag id (recreating the same
  *   label allocates a new id). Upstream `TagService.Delete` refuses tags still
  *   in use with HTTP 409, so `plan` refuses whenever `/tag/detail` reports
@@ -436,16 +439,42 @@ export function registerManageTag(
                         }
                     };
                 } catch (err) {
-                    if (isUncertainArrWriteError(err)) context.library.invalidate();
-                    throw err;
+                    if (!isUncertainArrWriteError(err)) throw err;
+                    context.library.invalidate();
+                    const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
+                    const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
+                    throw new ServiceError(
+                        kind,
+                        adapter.id,
+                        `renaming tag #${bound.tagId} to "${bound.newLabel}" ended with an uncertain outcome: ${detail}`,
+                        {
+                            remedy: 'The rename may already have been applied. Check get_instance_options before retrying.',
+                            ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                            ambiguous: true,
+                            cause: err
+                        }
+                    );
                 }
             }
 
             try {
                 await adapter.deleteTag(bound.tagId);
             } catch (err) {
-                if (isUncertainArrWriteError(err)) context.library.invalidate();
-                throw err;
+                if (!isUncertainArrWriteError(err)) throw err;
+                context.library.invalidate();
+                const kind = err instanceof ServiceError ? err.kind : 'UpstreamError';
+                const detail = err instanceof ServiceError ? err.detail : err instanceof Error ? err.message : String(err);
+                throw new ServiceError(
+                    kind,
+                    adapter.id,
+                    `deleting tag #${bound.tagId} ended with an uncertain outcome: ${detail}`,
+                    {
+                        remedy: 'The deletion may already have been applied. Check get_instance_options before retrying.',
+                        ...(err instanceof ServiceError && err.status !== undefined ? { status: err.status } : {}),
+                        ambiguous: true,
+                        cause: err
+                    }
+                );
             }
             return {
                 deleted: `${adapter.id}:${bound.tagId}`,

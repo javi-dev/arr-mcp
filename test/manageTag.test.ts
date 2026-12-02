@@ -428,7 +428,10 @@ describe('manage_tag rename', () => {
         });
         await expect(
             hLegacySafeOnly.call({ service: 'lidarr', action: 'rename', id: 9, new_label: 'chamber-music' })
-        ).rejects.toMatchObject({ kind: 'PermissionDenied' });
+        ).rejects.toMatchObject({
+            kind: 'PermissionDenied',
+            detail: expect.stringMatching(/destructive permission/)
+        });
         expect(legacyMock.sent.filter(r => r.method === 'PUT')).toEqual([]);
 
         const hLegacy = harness({
@@ -452,7 +455,11 @@ describe('manage_tag rename', () => {
         const hUnc = harness({ adapters: [uncAdapter] });
         await expect(
             apply(hUnc, { service: 'radarr', action: 'rename', id: 1, new_label: 'new-tag' })
-        ).rejects.toMatchObject({ ambiguous: true });
+        ).rejects.toMatchObject({
+            ambiguous: true,
+            detail: expect.stringMatching(/renaming tag #1 to "new-tag" ended with an uncertain outcome/),
+            remedy: expect.stringContaining('get_instance_options')
+        });
         expect(hUnc.invalidate).toHaveBeenCalledTimes(1);
         await uncAdapter.listLibrary();
         const movieGetsAfter = uncRenameMock.sent.filter(r => r.path === '/api/v3/movie' && r.method === 'GET').length;

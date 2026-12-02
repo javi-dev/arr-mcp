@@ -3825,8 +3825,9 @@ handshake:
   creation. Validates every label against `^[a-z0-9-]+$`, deduplicates repeated
   labels, skips labels that already exist (returning a no-op when all exist),
   and posts each missing label to `POST /tag`.
-- **`rename`** (safe tier): identifies one existing tag by `id` or exact
-  `label` (case-insensitive, never substring), validates `new_label` against
+- **`rename`** (safe tier; `destructive` permission required for legacy labels
+  outside `^[a-z0-9-]+$`): identifies one existing tag by `id` or exact `label`
+  (case-insensitive, never substring), validates `new_label` against
   `^[a-z0-9-]+$`, refuses conflicts with another tag, reads `GET /tag/detail`
   to report current reference counts in the preview, and calls `PUT /tag/{id}`.
   All existing references remain attached to the tag id under the new label.
