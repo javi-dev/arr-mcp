@@ -439,6 +439,852 @@ describe('SABnzbd history', () => {
         const rows = await new SabnzbdAdapter(sabConfig, answering(SLOTS)).readHistory({});
         expect(rows[0]?.title).toMatch(/untrusted/);
     });
+
+    it('extracts Download and Servers stage_log lines only on failed jobs at detail: full and omits Source and post-processing', async () => {
+        const slotsWithStages = {
+            history: {
+                slots: [
+                    {
+                        nzo_id: 'SABnzbd_nzo_ok',
+                        name: 'Good.Release',
+                        status: 'Completed',
+                        completed: 1_788_000_150,
+                        stage_log: [
+                            { name: 'Download', actions: ['Downloaded in 4 seconds at an average of 90.0 MB/s<br/>Age: 12d'] },
+                            { name: 'Servers', actions: ['news1.example.test=1.2 GB'] }
+                        ]
+                    },
+                    {
+                        nzo_id: 'SABnzbd_nzo_fail',
+                        name: 'Missing.Articles.Release',
+                        status: 'Failed',
+                        fail_message: 'Aborted, cannot be completed',
+                        completed: 1_788_000_200,
+                        stage_log: [
+                            {
+                                name: 'Source',
+                                actions: ['https://indexer.example.test/api?t=get&id=42&apikey=source-secret-9999']
+                            },
+                            {
+                                name: 'Download',
+                                actions: [
+                                    'Downloaded in 8 seconds at an average of 45.2 MB/s<br/>Age: 142d<br/>400 articles were malformed'
+                                ]
+                            },
+                            {
+                                name: 'Servers',
+                                actions: ['news1.example.test=250 MB, news2.example.test=120 MB']
+                            },
+                            {
+                                name: 'Unpack',
+                                actions: ['Skipped unpacking to /media/downloads/Missing.Articles.Release']
+                            }
+                        ]
+                    }
+                ]
+            }
+        };
+
+        const adapter = new SabnzbdAdapter(sabConfig, answering(slotsWithStages));
+        const full = await buildGetHistory([adapter], { detail: 'full', limit: 10 });
+        const standard = await buildGetHistory([adapter], { detail: 'standard', limit: 10 });
+        const minimal = await buildGetHistory([adapter], { detail: 'minimal', limit: 10 });
+
+        const failedFull = full.items.find(i => i.id === 'SABnzbd_nzo_fail')!;
+        const okFull = full.items.find(i => i.id === 'SABnzbd_nzo_ok')!;
+        expect(okFull.downloadLog).toBeUndefined();
+
+        expect(failedFull.reason).toBe('<<untrusted:sabnzbd.fail_message>>Aborted, cannot be completed<</>>');
+        expect(failedFull.downloadLog).toEqual([
+            '<<untrusted:sabnzbd.stage_log>>Downloaded in 8 seconds at an average of 45.2 MB/s<</>>',
+            '<<untrusted:sabnzbd.stage_log>>Age: 142d<</>>',
+            '<<untrusted:sabnzbd.stage_log>>400 articles were malformed<</>>',
+            '<<untrusted:sabnzbd.stage_log>>news1.example.test=250 MB, news2.example.test=120 MB<</>>'
+        ]);
+
+        const serializedFull = JSON.stringify(full);
+        expect(serializedFull).not.toContain('source-secret-9999');
+        expect(serializedFull).not.toContain('/media/downloads');
+
+        const failedStandard = standard.items.find(i => i.id === 'SABnzbd_nzo_fail')!;
+        const failedMinimal = minimal.items.find(i => i.id === 'SABnzbd_nzo_fail')!;
+        expect(failedStandard.downloadLog).toBeUndefined();
+        expect(failedMinimal.downloadLog).toBeUndefined();
+
+        const fullLine = historyLine(failedFull);
+        expect(fullLine).toContain('Aborted, cannot be completed');
+        expect(fullLine).toContain('download:');
+        expect(fullLine).toContain('news1.example.test=250 MB');
+
+        const standardLine = historyLine(failedStandard);
+        expect(standardLine).toContain('Aborted, cannot be completed');
+        expect(standardLine).not.toContain('download:');
+    });
+
+    it('scrubs URLs in fail_message and stage_log across newlines, <br/> breaks, and semicolon-split actions while preserving multi-line stages', async () => {
+        const failSecret = 'fail-secret-key-1111';
+        const nlSecret = 'nl-secret-key-2222';
+        const brSecret = 'br-secret-key-3333';
+        const semiSecret = 'semi-secret-key-4444';
+        const serverUrlSecret = 'server-url-pw-5555';
+        const slots = {
+            history: {
+                slots: [
+                    {
+                        nzo_id: 'SABnzbd_nzo_scrub',
+                        name: 'Url.Leak.Test',
+                        status: 'Failed',
+                        fail_message: `Fetch failed at https://indexer.example.test/api?t=get&apikey=${failSecret}`,
+                        completed: 1_788_000_250,
+                        stage_log: [
+                            {
+                                name: 'Download',
+                                actions: [
+                                    `Age: 142d<br/>Failed at 12:30 from Backup@news.example.test<br/>https://indexer.example.test/dl?id=1&\napikey=${nlSecret}<br/>https://indexer.example.test/get?id=2<br/>&apikey=${brSecret}`,
+                                    // SABnzbd splits persisted stage_log actions at `;`, which can split a query string.
+                                    'https://indexer.example.test/get?id=3',
+                                    `apikey=${semiSecret}`
+                                ]
+                            },
+                            {
+                                name: 'Servers',
+                                actions: [
+                                    `nntps://user:${serverUrlSecret}@news1.example.test=250 MB, news2.example.test=120 MB, News@EU=50 MB`
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        };
+
+        const adapter = new SabnzbdAdapter(sabConfig, answering(slots));
+        const full = await buildGetHistory([adapter], { detail: 'full', limit: 10 });
+        const serialized = JSON.stringify(full);
+        for (const secret of [failSecret, nlSecret, brSecret, semiSecret, serverUrlSecret]) {
+            expect(serialized).not.toContain(secret);
+        }
+        // Multi-line Download stage preserves earlier lines and ordinary `@` labels.
+        expect(full.items[0]?.downloadLog?.[0]).toBe('<<untrusted:sabnzbd.stage_log>>Age: 142d<</>>');
+        expect(full.items[0]?.downloadLog?.[1]).toBe('<<untrusted:sabnzbd.stage_log>>Failed at 12:30 from Backup@news.example.test<</>>');
+        expect(full.items[0]?.downloadLog?.some(l => l.includes('news2.example.test=120 MB'))).toBe(true);
+        expect(full.items[0]?.downloadLog?.some(l => l.includes('News@EU=50 MB'))).toBe(true);
+        const line = historyLine(full.items[0]!);
+        expect(line).not.toContain(failSecret);
+        expect(line).not.toContain(serverUrlSecret);
+    });
+
+    it('budgets downloadLog and failure reasons across the full registered tool response and avoids broken escapes', async () => {
+        const callTool = async (adapter: ServiceAdapter, args: Record<string, unknown>) => {
+            let handler:
+                | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+                | undefined;
+            const server = {
+                registerTool(_name: string, _config: unknown, h: typeof handler) {
+                    handler = h;
+                }
+            };
+            registerGetHistory(server as never, [adapter]);
+            return await handler!({ source: 'services', detail: 'full', limit: 100, ...args });
+        };
+
+        // Exact 50-line limit has no truncation marker; 51 lines caps at 50 and ends with `…[truncated]`.
+        const exactFifty = Array.from({ length: 50 }, (_, i) => `l${i + 1}`).join('<br/>');
+        const fiftyOne = Array.from({ length: 51 }, (_, i) => `l${i + 1}`).join('<br/>');
+        const lineCapRows = await new SabnzbdAdapter(
+            sabConfig,
+            answering({
+                history: {
+                    slots: [
+                        {
+                            nzo_id: 'SABnzbd_nzo_50',
+                            name: 'Exact.Fifty',
+                            status: 'Failed',
+                            completed: 1_788_000_301,
+                            stage_log: [{ name: 'Download', actions: [exactFifty] }]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_51',
+                            name: 'Over.Fifty',
+                            status: 'Failed',
+                            completed: 1_788_000_300,
+                            stage_log: [{ name: 'Download', actions: [fiftyOne] }]
+                        }
+                    ]
+                }
+            })
+        ).readHistory({});
+        expect(lineCapRows[0]?.downloadLog).toHaveLength(50);
+        expect(lineCapRows[0]?.downloadLog?.[49]).toBe('<<untrusted:sabnzbd.stage_log>>l50<</>>');
+        expect(lineCapRows[1]?.downloadLog).toHaveLength(50);
+        expect(lineCapRows[1]?.downloadLog?.[49]).toBe('<<untrusted:sabnzbd.stage_log>>…[truncated]<</>>');
+
+        const bigServersLine = Array.from({ length: 60 }, (_, i) => `news${i + 1}.example.test=250 MB`).join(', ');
+        const fiftyShortLines = Array.from({ length: 50 }, (_, i) => `l${i}`).join('<br/>');
+        const angleBracketStorm = `${'<'.repeat(800)}😀`;
+        const longReason = 'Missing archive data. '.repeat(45);
+
+        // Single-row page with 800 `<` characters must never emit a partial `\u…[truncated]<</>>` escape.
+        const singleAngleResponse = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: [
+                            {
+                                nzo_id: 'SABnzbd_nzo_angle_single',
+                                name: 'Angle.Single',
+                                status: 'Failed',
+                                fail_message: angleBracketStorm,
+                                completed: 1_788_000_400,
+                                stage_log: [{ name: 'Download', actions: [angleBracketStorm] }]
+                            }
+                        ]
+                    }
+                })
+            ),
+            { detail: 'full', limit: 10 }
+        );
+        const singleItem = (
+            singleAngleResponse.structuredContent as { items: Array<{ reason?: string; downloadLog?: string[] }> }
+        ).items[0]!;
+        expect(singleItem.reason).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        expect(singleItem.downloadLog?.[0]).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        expect(singleAngleResponse.content[0]?.text).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>/);
+
+        // Both ASCII and multibyte `Download` lines exceeding `FENCE_MAX_LENGTH` must leave room for `Servers`
+        // while keeping the serialized `downloadLog` array strictly within the 4,096-byte slot cap.
+        const longDownloadWithServers = await new SabnzbdAdapter(
+            sabConfig,
+            answering({
+                history: {
+                    slots: [
+                        {
+                            nzo_id: 'SABnzbd_nzo_long_dl_ascii',
+                            name: 'Long.Download.Stage.Ascii',
+                            status: 'Failed',
+                            completed: 1_788_000_461,
+                            stage_log: [
+                                { name: 'Download', actions: ['x'.repeat(2_500)] },
+                                { name: 'Servers', actions: ['news1.example.test=250 MB'] }
+                            ]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_long_dl_cjk',
+                            name: 'Long.Download.Stage.Cjk',
+                            status: 'Failed',
+                            completed: 1_788_000_460,
+                            stage_log: [
+                                { name: 'Download', actions: ['映'.repeat(2_500)] },
+                                { name: 'Servers', actions: ['news.example.test=250 MB'] }
+                            ]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_49dl_2srv',
+                            name: 'Many.Download.And.Servers',
+                            status: 'Failed',
+                            completed: 1_788_000_459,
+                            stage_log: [
+                                { name: 'Download', actions: Array.from({ length: 49 }, (_, i) => `d${i + 1}`) },
+                                { name: 'Servers', actions: ['news1.example.test=250 MB', 'news2.example.test=120 MB', 'news3.example.test=60 MB'] }
+                            ]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_long_first_srv',
+                            name: 'Long.Download.And.Long.First.Server',
+                            status: 'Failed',
+                            completed: 1_788_000_458,
+                            stage_log: [
+                                { name: 'Download', actions: ['映'.repeat(2500), ...Array.from({ length: 48 }, (_, i) => `d${i + 1}`)] },
+                                {
+                                    name: 'Servers',
+                                    actions: [`${'N'.repeat(974)}=1 MB`, 'news.example.test=1 MB', 'backup.example.test=1 MB']
+                                }
+                            ]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_two_tight_srv',
+                            name: 'Long.Download.And.Two.Tight.Servers',
+                            status: 'Failed',
+                            completed: 1_788_000_457,
+                            stage_log: [
+                                { name: 'Download', actions: ['映'.repeat(2500)] },
+                                {
+                                    name: 'Servers',
+                                    actions: [`${'M'.repeat(932)}=1 MB`, 's2.example.test=1 MB', 's3.example.test=1 MB']
+                                }
+                            ]
+                        },
+                        {
+                            nzo_id: 'SABnzbd_nzo_dup_srv_stage',
+                            name: 'Long.Download.And.Duplicate.Servers.Stages',
+                            status: 'Failed',
+                            completed: 1_788_000_456,
+                            stage_log: [
+                                { name: 'Download', actions: ['映'.repeat(2500)] },
+                                { name: 'Servers', actions: [`${'P'.repeat(974)}=1 MB`] },
+                                { name: 'Servers', actions: ['second.example.test=1 MB'] }
+                            ]
+                        }
+                    ]
+                }
+            })
+        ).readHistory({});
+        expect(longDownloadWithServers[0]?.downloadLog).toHaveLength(2);
+        expect(longDownloadWithServers[0]?.downloadLog?.[1]).toBe('<<untrusted:sabnzbd.stage_log>>news1.example.test=250 MB<</>>');
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[0]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+        expect(longDownloadWithServers[1]?.downloadLog).toHaveLength(2);
+        expect(longDownloadWithServers[1]?.downloadLog?.[1]).toBe('<<untrusted:sabnzbd.stage_log>>news.example.test=250 MB<</>>');
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[1]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+        // 49+ Download lines followed by multiple Servers lines still retain at least one provider line plus marker.
+        expect(longDownloadWithServers[2]?.downloadLog).toHaveLength(50);
+        expect(longDownloadWithServers[2]?.downloadLog?.some(l => l.includes('news1.example.test=250 MB'))).toBe(true);
+        expect(longDownloadWithServers[2]?.downloadLog?.[49]).toBe('<<untrusted:sabnzbd.stage_log>>…[truncated]<</>>');
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[2]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+        // A long first Servers line that fills the reserved block is shortened in place instead of wiped.
+        expect(longDownloadWithServers[3]?.downloadLog).toHaveLength(2);
+        expect(longDownloadWithServers[3]?.downloadLog?.[1]).toContain('NNNN');
+        expect(longDownloadWithServers[3]?.downloadLog?.[1]).toMatch(/…\[truncated\]<<\/>>$/);
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[3]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+        // Two Servers lines whose combined length leaves no room for a standalone marker still keep the first provider.
+        expect(longDownloadWithServers[4]?.downloadLog).toHaveLength(2);
+        expect(longDownloadWithServers[4]?.downloadLog?.[1]).toContain('MMMM');
+        expect(longDownloadWithServers[4]?.downloadLog?.[1]).toMatch(/…\[truncated\]<<\/>>$/);
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[4]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+        // Duplicate Servers stages still protect the first Servers provider line from being popped.
+        expect(longDownloadWithServers[5]?.downloadLog).toHaveLength(2);
+        expect(longDownloadWithServers[5]?.downloadLog?.[1]).toContain('PPPP');
+        expect(longDownloadWithServers[5]?.downloadLog?.[1]).toMatch(/…\[truncated\]<<\/>>$/);
+        expect(Buffer.byteLength(JSON.stringify(longDownloadWithServers[5]?.downloadLog), 'utf8')).toBeLessThanOrEqual(4_096);
+
+        // Page-level budgeting through the registered tool must keep at least one `Servers` provider
+        // line on every row even when each row starts with a 640-character `Download` line.
+        const hundredLongDlWithServer = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_page_srv_${i}`,
+                            name: `Release.${i}`,
+                            status: 'Failed',
+                            fail_message: 'Aborted, cannot be completed',
+                            completed: 1_788_000_500 + i,
+                            stage_log: [
+                                { name: 'Download', actions: [`Downloaded: ${'D'.repeat(628)}`] },
+                                { name: 'Servers', actions: [`news${i}.example.test=250 MB`] }
+                            ]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(hundredLongDlWithServer, 40_000);
+        const pageServerItems = (
+            hundredLongDlWithServer.structuredContent as {
+                items: Array<Record<string, unknown> & { downloadLog?: string[] }>;
+            }
+        ).items;
+        expect(pageServerItems).toHaveLength(100);
+        for (const item of pageServerItems) {
+            expect(Object.hasOwn(item, 'downloadLogServersStart')).toBe(false);
+            expect(item.downloadLog?.some(l => /news\d+\.example\.test=250 MB/.test(l))).toBe(true);
+            expect(item.downloadLog?.[0]).toMatch(/…\[truncated\]<<\/>>$/);
+        }
+        expect(hundredLongDlWithServer.content[0]?.text).toContain('news99.example.test=250 MB');
+        expect(hundredLongDlWithServer.content[0]?.text).toContain('news0.example.test=250 MB');
+
+        // Tight page budget where `news=1 MB` fits intact (~98 bytes) but a second provider and
+        // inline `…[truncated]` marker (~126 bytes) do not: keep the first provider intact on all
+        // 100 rows (never cut or dropped) and report the omitted lines via the top-level page `note`.
+        const tightTwoProviders = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_tight_srv_${i}`,
+                            name: `${'T'.repeat(603)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_000_700 + i,
+                            stage_log: [{ name: 'Servers', actions: ['news=1 MB', 'backup=1 MB'] }]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightTwoProviders, 40_000);
+        const tightTwoStructured = tightTwoProviders.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightTwoStructured.items).toHaveLength(100);
+        // First row sits squarely inside the [98, 125]-byte window where the inline marker cannot fit.
+        expect(tightTwoStructured.items[0]?.downloadLog).toEqual(['<<untrusted:sabnzbd.stage_log>>news=1 MB<</>>']);
+        for (const item of tightTwoStructured.items) {
+            expect(item.downloadLog?.some(l => l.includes('news=1 MB'))).toBe(true);
+        }
+        expect(tightTwoStructured.note).toContain('omitted');
+        expect(tightTwoProviders.content[0]?.text).toContain('omitted');
+
+        // Same tight budget with SABnzbd's real comma-joined `Servers` action shape
+        // (`news=1.0 MB, backup=1.0 MB` in one action): preserve the complete first provider
+        // entry on all 100 rows and signal omission via the page `note` or inline marker.
+        const tightCommaProviders = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_tight_csv_${i}`,
+                            name: `${'T'.repeat(601)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_000_750 + i,
+                            stage_log: [{ name: 'Servers', actions: ['news=1.0 MB, backup=1.0 MB'] }]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightCommaProviders, 40_000);
+        const tightCommaStructured = tightCommaProviders.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightCommaStructured.items).toHaveLength(100);
+        expect(tightCommaStructured.items[0]?.downloadLog).toEqual(['<<untrusted:sabnzbd.stage_log>>news=1.0 MB<</>>']);
+        for (const item of tightCommaStructured.items) {
+            expect(item.downloadLog?.some(l => l.includes('news=1.0 MB'))).toBe(true);
+        }
+        expect(tightCommaStructured.note).toContain('omitted');
+        expect(tightCommaProviders.content[0]?.text).toContain('omitted');
+
+        // Tight page budget where `Servers` reservation leaves no room for `Download`: keep
+        // `Servers` on every row and report the dropped `Download` stage via the page `note`.
+        const tightDropDownload = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_drop_dl_${i}`,
+                            name: `${'T'.repeat(585)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_000_850 + i,
+                            stage_log: [
+                                { name: 'Download', actions: [`Downloaded: ${'D'.repeat(628)}`] },
+                                { name: 'Servers', actions: [`s${i}.example.test=1 MB`] }
+                            ]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightDropDownload, 40_000);
+        const tightDropStructured = tightDropDownload.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightDropStructured.items).toHaveLength(100);
+        expect(tightDropStructured.items[0]?.downloadLog).toEqual([
+            '<<untrusted:sabnzbd.stage_log>>s99.example.test=1 MB<</>>'
+        ]);
+        expect(tightDropStructured.items.every(item => item.downloadLog?.some(l => /s\d+\.example\.test=1 MB/.test(l)))).toBe(true);
+        expect(tightDropStructured.note).toContain('omitted');
+        expect(tightDropDownload.content[0]?.text).toContain('omitted');
+
+        // Split `Download` + comma-joined `Servers` under a tight budget exercises the
+        // split-branch `preserveCommaSegment` path and keeps the complete first provider.
+        const tightSplitComma = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_split_csv_${i}`,
+                            name: `${'T'.repeat(600)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_000_900 + i,
+                            stage_log: [
+                                { name: 'Download', actions: [`Downloaded: ${'D'.repeat(628)}`] },
+                                { name: 'Servers', actions: ['news=1.0 MB, backup=1.0 MB'] }
+                            ]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightSplitComma, 40_000);
+        const tightSplitCommaStructured = tightSplitComma.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightSplitCommaStructured.items).toHaveLength(100);
+        expect(tightSplitCommaStructured.items[0]?.downloadLog?.at(-1)).toBe(
+            '<<untrusted:sabnzbd.stage_log>>news=1.0 MB<</>>'
+        );
+        expect(
+            tightSplitCommaStructured.items.every(item => item.downloadLog?.some(l => l.includes('news=1.0 MB')))
+        ).toBe(true);
+        expect(tightSplitCommaStructured.note).toContain('omitted');
+
+        // A comma inside a server display name (`Main, west=1.0 MB, Backup=1.0 MB`) must not be
+        // treated as a provider boundary; the complete entry `Main, west=1.0 MB` stays intact.
+        const tightDisplayComma = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_disp_csv_${i}`,
+                            name: `${'T'.repeat(595)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_000_950 + i,
+                            stage_log: [{ name: 'Servers', actions: ['Main, west=1.0 MB, Backup=1.0 MB'] }]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightDisplayComma, 40_000);
+        const tightDisplayStructured = tightDisplayComma.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightDisplayStructured.items[0]?.downloadLog).toEqual([
+            '<<untrusted:sabnzbd.stage_log>>Main, west=1.0 MB<</>>'
+        ]);
+        expect(tightDisplayStructured.note).toContain('omitted');
+
+        // Display names containing `=<digits>` or `=<digits>TB` before a comma (`Plan=2, West`
+        // or `Plan=2TB, West`) must not split mid-name, while SABnzbd's unspaced integer byte
+        // count (`42B`) and spaced prefixed units (`1.0 MB`) both close a provider entry.
+        for (const { actions, expectedFirst } of [
+            {
+                actions: ['Main=1.0 MB, Plan=2, West=1.0 MB, Backup=1.0 MB'],
+                expectedFirst: '<<untrusted:sabnzbd.stage_log>>Main=1.0 MB<</>>'
+            },
+            {
+                actions: ['Main=1.0 MB, Plan=2TB, West=1.0 MB, Backup=1.0 MB'],
+                expectedFirst: '<<untrusted:sabnzbd.stage_log>>Main=1.0 MB<</>>'
+            },
+            {
+                actions: ['Main=42B, Backup=1.0 MB'],
+                expectedFirst: '<<untrusted:sabnzbd.stage_log>>Main=42B<</>>'
+            }
+        ]) {
+            const tightDisplayEqComma = await callTool(
+                new SabnzbdAdapter(
+                    sabConfig,
+                    answering({
+                        history: {
+                            slots: Array.from({ length: 100 }, (_, i) => ({
+                                nzo_id: `SABnzbd_nzo_eq_csv_${i}`,
+                                name: `${'T'.repeat(594)}_${i}`,
+                                status: 'Failed',
+                                completed: 1_788_000_975 + i,
+                                stage_log: [{ name: 'Servers', actions }]
+                            }))
+                        }
+                    })
+                ),
+                { detail: 'full', limit: 100 }
+            );
+            expectWithinBudget(tightDisplayEqComma, 40_000);
+            const tightDisplayEqStructured = tightDisplayEqComma.structuredContent as {
+                items: Array<{ downloadLog?: string[] }>;
+                note?: string;
+            };
+            expect(tightDisplayEqStructured.items[0]?.downloadLog).toEqual([expectedFirst]);
+            expect(tightDisplayEqStructured.note).toContain('omitted');
+        }
+
+        // Inline `…[truncated]` must never displace a complete provider entry: when both
+        // `news=1.0 MB` and `a=1 KB` fit intact (`118` bytes) within a ~126-byte budget while
+        // `news=1.0 MB, a=1 KB…[truncated]` (`146` bytes) does not, keep both providers + note.
+        const tightTwoBeforeMarker = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_two_csv_${i}`,
+                            name: `${'T'.repeat(592)}_${i}`,
+                            status: 'Failed',
+                            completed: 1_788_001_000 + i,
+                            stage_log: [
+                                { name: 'Servers', actions: ['news=1.0 MB, a=1 KB, backup.example.test=1.0 MB'] }
+                            ]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        expectWithinBudget(tightTwoBeforeMarker, 40_000);
+        const tightTwoMarkerStructured = tightTwoBeforeMarker.structuredContent as {
+            items: Array<{ downloadLog?: string[] }>;
+            note?: string;
+        };
+        expect(tightTwoMarkerStructured.items[0]?.downloadLog).toEqual([
+            '<<untrusted:sabnzbd.stage_log>>news=1.0 MB, a=1 KB<</>>'
+        ]);
+        expect(tightTwoMarkerStructured.note).toContain('omitted');
+
+        // Maximum page size (500 rows across 5 named SABnzbd instances) stays within 40,000 tokens
+        // for both short-title diagnostic rows and near-ceiling rows that emit the omission `note`.
+        const callToolMulti = async (adapters: ServiceAdapter[], args: Record<string, unknown>) => {
+            let handler:
+                | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+                | undefined;
+            const server = {
+                registerTool(_name: string, _config: unknown, h: typeof handler) {
+                    handler = h;
+                }
+            };
+            registerGetHistory(server as never, adapters);
+            return await handler!({ source: 'services', detail: 'full', limit: 500, ...args });
+        };
+
+        const fiveAdaptersShort = Array.from({ length: 5 }, (_, inst) =>
+            new SabnzbdAdapter(
+                { ...sabConfig, name: `sab${inst + 1}` },
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: String(inst * 100 + i),
+                            name: '',
+                            status: 'Failed',
+                            fail_message: 'R',
+                            completed: 1_788_000_000 + inst * 100 + i,
+                            stage_log: [{ name: 'Servers', actions: ['AAAAA'] }]
+                        }))
+                    }
+                })
+            )
+        );
+        const fiveHundredShort = await callToolMulti(fiveAdaptersShort, { detail: 'full', limit: 500 });
+        expectWithinBudget(fiveHundredShort, 40_000);
+
+        const fiveAdaptersNearCeiling = Array.from({ length: 5 }, (_, inst) =>
+            new SabnzbdAdapter(
+                { ...sabConfig, name: `sab${inst + 1}` },
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_${inst}_${i}`,
+                            name: `${'T'.repeat(28)}_${i}`,
+                            status: 'Failed',
+                            fail_message: 'Aborted, cannot be completed',
+                            completed: 1_788_000_000 + inst * 100 + i,
+                            stage_log: [{ name: 'Servers', actions: ['news.example.test=250 MB'] }]
+                        }))
+                    }
+                })
+            )
+        );
+        const fiveHundredNearCeiling = await callToolMulti(fiveAdaptersNearCeiling, { detail: 'full', limit: 500 });
+        expectWithinBudget(fiveHundredNearCeiling, 40_000);
+        expect((fiveHundredNearCeiling.structuredContent as { note?: string }).note).toContain('omitted');
+
+        // Tight baselines near the 160,000-byte ceiling exercise both fallback branches of the
+        // omission `note`: first shortening to `"Details omitted."`, then dropping `note` entirely
+        // when even the short note would cross 160,000 bytes.
+        const makeTightCeilingAdapters = (paddedRows: number, includeDiagnostics: boolean) =>
+            Array.from({ length: 5 }, (_, inst) =>
+                new SabnzbdAdapter(
+                    { ...sabConfig, name: `sab${inst + 1}` },
+                    answering({
+                        history: {
+                            slots: Array.from({ length: 100 }, (_, i) => {
+                                const rowIndex = inst * 100 + i;
+                                const titleLen = rowIndex < paddedRows ? 31 : 30;
+                                return {
+                                    nzo_id: `SABnzbd_nzo_${inst}_${i}`,
+                                    name: `${'T'.repeat(titleLen)}_${i}`,
+                                    status: 'Failed',
+                                    ...(includeDiagnostics
+                                        ? {
+                                              fail_message: 'Aborted, cannot be completed',
+                                              stage_log: [{ name: 'Servers', actions: ['news.example.test=250 MB'] }]
+                                          }
+                                        : {}),
+                                    completed: 1_788_000_000 + rowIndex
+                                };
+                            })
+                        }
+                    })
+                )
+            );
+        const payloadBytes = (res: { content: { type: string; text: string }[]; structuredContent: unknown }) =>
+            Buffer.byteLength(JSON.stringify(res), 'utf8');
+
+        // 138 rows padded by 1 ASCII char (+276 bytes across text + structuredContent): baseline
+        // sits at 159,900 bytes, where the full note would exceed 160,000 but the short note fits.
+        const shortNoteBaseline = await callToolMulti(makeTightCeilingAdapters(138, false), { detail: 'full', limit: 500 });
+        expect(payloadBytes(shortNoteBaseline)).toBe(159_900);
+        const shortNoteResult = await callToolMulti(makeTightCeilingAdapters(138, true), { detail: 'full', limit: 500 });
+        expect(payloadBytes(shortNoteResult)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(shortNoteResult, 40_000);
+        expect((shortNoteResult.structuredContent as { note?: string }).note).toBe('Details omitted.');
+        expect(shortNoteResult.content[0]?.text).toContain('Details omitted.');
+
+        // 178 rows padded by 1 ASCII char (+356 bytes): baseline sits at 159,980 bytes, where even
+        // the short note would exceed 160,000 bytes, so `note` is omitted to stay within cap.
+        const noNoteBaseline = await callToolMulti(makeTightCeilingAdapters(178, false), { detail: 'full', limit: 500 });
+        expect(payloadBytes(noNoteBaseline)).toBe(159_980);
+        const noNoteResult = await callToolMulti(makeTightCeilingAdapters(178, true), { detail: 'full', limit: 500 });
+        expect(payloadBytes(noNoteResult)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(noNoteResult, 40_000);
+        expect((noNoteResult.structuredContent as { note?: string }).note).toBeUndefined();
+        expect(noNoteResult.content[0]?.text).not.toContain('omitted');
+
+        // When baseline titles exhaust the page budget, omitted diagnostics set a top-level `note`.
+        const cjkHeavyPage = await callTool(
+            new SabnzbdAdapter(
+                sabConfig,
+                answering({
+                    history: {
+                        slots: Array.from({ length: 100 }, (_, i) => ({
+                            nzo_id: `SABnzbd_nzo_cjk_${i}`,
+                            name: `${'映'.repeat(240)}_${i}`,
+                            status: 'Failed',
+                            fail_message: 'Aborted, cannot be completed',
+                            completed: 1_788_000_000 + i,
+                            stage_log: [{ name: 'Download', actions: ['Downloaded in 10 seconds'] }]
+                        }))
+                    }
+                })
+            ),
+            { detail: 'full', limit: 100 }
+        );
+        const cjkStructured = cjkHeavyPage.structuredContent as { note?: string };
+        expect(cjkStructured.note).toContain('omitted');
+        expect(cjkHeavyPage.content[0]?.text).toContain('omitted');
+
+        for (const scenario of [
+            {
+                titlePrefix: 'Release.Number',
+                fail_message: 'Aborted, cannot be completed',
+                stage_log: [
+                    { name: 'Download', actions: ['Downloaded in 10 seconds<br/>400 articles were malformed'] },
+                    { name: 'Servers', actions: [bigServersLine] }
+                ]
+            },
+            {
+                titlePrefix: 'Release.Number',
+                fail_message: 'Aborted, cannot be completed',
+                stage_log: [{ name: 'Download', actions: [fiftyShortLines] }],
+                expectTruncatedMarker: true
+            },
+            {
+                titlePrefix: 'Release.Number',
+                fail_message: 'Aborted, cannot be completed',
+                stage_log: [{ name: 'Download', actions: [angleBracketStorm] }]
+            },
+            {
+                titlePrefix: 'Release.Number',
+                fail_message: longReason,
+                stage_log: [{ name: 'Download', actions: ['Downloaded in 10 seconds'] }]
+            },
+            {
+                // Combined worst case: 120-char ASCII title + 45x long reason + 60-server Servers stage.
+                titlePrefix: 'A'.repeat(100),
+                fail_message: longReason,
+                stage_log: [
+                    { name: 'Download', actions: ['Downloaded in 10 seconds'] },
+                    { name: 'Servers', actions: [bigServersLine] }
+                ]
+            }
+        ]) {
+            const hundredFailed = {
+                history: {
+                    slots: Array.from({ length: 100 }, (_, i) => ({
+                        nzo_id: `SABnzbd_nzo_${i}`,
+                        name: `${scenario.titlePrefix}.${i}.1080p.WEB-DL`,
+                        status: 'Failed',
+                        fail_message: scenario.fail_message,
+                        completed: 1_788_000_000 + i,
+                        stage_log: scenario.stage_log
+                    }))
+                }
+            };
+            const response = await callTool(new SabnzbdAdapter(sabConfig, answering(hundredFailed)), {
+                detail: 'full',
+                limit: 100
+            });
+            const structured = response.structuredContent as { items: Array<{ reason?: string; downloadLog?: string[] }> };
+            expect(structured.items).toHaveLength(100);
+            expectWithinBudget(response, 40_000);
+            // Every kept reason and downloadLog line must stay a well-formed closed fence with no half-escape.
+            for (const item of structured.items) {
+                if (item.reason !== undefined) {
+                    expect(item.reason.startsWith('<<untrusted:sabnzbd.fail_message>>')).toBe(true);
+                    expect(item.reason.endsWith('<</>>')).toBe(true);
+                    expect(item.reason).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+                }
+                const log = item.downloadLog ?? [];
+                if (scenario.expectTruncatedMarker && log.length > 0) {
+                    expect(log[log.length - 1]).toContain('…[truncated]');
+                }
+                for (const line of log) {
+                    expect(line.startsWith('<<untrusted:sabnzbd.stage_log>>')).toBe(true);
+                    expect(line.endsWith('<</>>')).toBe(true);
+                    expect(line).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+                }
+            }
+        }
+    });
+});
+
+describe('historyLine for failed download-client rows', () => {
+    it('includes reason for failed sabnzbd (including named instances), nzbget, and shelfmark rows, and omits it when not failed', () => {
+        const sabFailed = historyLine({
+            service: 'sabnzbd/usenet',
+            id: 'nzo_1',
+            at: '2026-10-09T10:00:00Z',
+            event: 'failed',
+            title: 'Broken.Release',
+            reason: '<<untrusted:sabnzbd/usenet.fail_message>>Aborted, cannot be completed<</>>'
+        });
+        expect(sabFailed).toContain('Aborted, cannot be completed');
+
+        const nzbgetFailed = historyLine({
+            service: 'nzbget',
+            id: '4',
+            at: '2026-10-09T10:00:00Z',
+            event: 'failed',
+            title: 'Broken.Release',
+            reason: '<<untrusted:nzbget.Status>>FAILURE/UNPACK<</>>'
+        });
+        expect(nzbgetFailed).toContain('FAILURE/UNPACK');
+
+        const shelfmarkFailed = historyLine({
+            service: 'shelfmark',
+            id: 'abc',
+            at: '2026-10-09T10:00:00Z',
+            event: 'failed',
+            title: 'Broken.Book',
+            reason: '<<untrusted:shelfmark.reason>>Download timed out<</>>'
+        });
+        expect(shelfmarkFailed).toContain('Download timed out');
+
+        const sabImported = historyLine({
+            service: 'sabnzbd',
+            id: 'nzo_2',
+            at: '2026-10-09T10:00:00Z',
+            event: 'imported',
+            title: 'Good.Release',
+            reason: 'should not print on imported'
+        });
+        expect(sabImported).not.toContain('should not print on imported');
+    });
 });
 
 describe('historyLine for Cleanuparr rows', () => {

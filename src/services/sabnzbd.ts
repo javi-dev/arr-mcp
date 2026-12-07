@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { instanceId } from '../config/instances.ts';
 import { instantOf } from '../core/instant.ts';
 import type { ConfigByService, ServiceId } from '../config/schema.ts';
@@ -5,7 +6,8 @@ import { queryParamKey } from '../core/auth.ts';
 import { SHORT_READ_TTL_MS, cached } from '../core/cache.ts';
 import { ServiceError } from '../core/errors.ts';
 import { ServiceHttp } from '../core/http.ts';
-import { fenceText } from '../core/fence.ts';
+import { FENCE_MAX_LENGTH, fenceText, stripDangerous } from '../core/fence.ts';
+import { scrubUrls } from '../core/pastedUrl.ts';
 import {
     diagnoseConnection,
     RESUME_HELD_QUEUE,
@@ -31,7 +33,11 @@ import {
     type RetryMethod,
     type RetryOutcome,
     type RetryTarget,
+    type SabArticleWindowStats,
+    type SabClientServersResult,
     type SabClientSettingsRead,
+    type SabServerConfig,
+    type SabServerStats,
     type SabSettingChange,
     type ServiceAdapter,
     type SpeedLimit,
@@ -75,6 +81,7 @@ type RawHistorySlot = {
     name?: string;
     status?: string;
     fail_message?: string;
+    stage_log?: unknown;
     /** Unix seconds. */
     completed?: number;
     /** The job SABnzbd's post-processor is working on now (`pp_active`), which sets the wait as it starts. */
@@ -240,6 +247,7 @@ const UNWANTED_ACTIONS = ['off', 'pause', 'abort'] as const;
 /** The only keywords this adapter reads or writes through `get_config` and `set_config`, all in `misc`. */
 const SETTING_KEYWORDS = [
     'fail_hopeless_jobs',
+    'pre_check',
     'unwanted_extensions',
     'unwanted_extensions_mode',
     'action_on_unwanted_extensions',
@@ -260,7 +268,8 @@ const boolSetting = (value: unknown): boolean | null => {
 };
 
 const numberSetting = (value: unknown): number | null => {
-    if (value === '' || value === null || value === undefined) return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'string' || value.trim() === '') return null;
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : null;
 };
@@ -286,6 +295,499 @@ const sameSetting = (keyword: string, sent: unknown, read: unknown): boolean => 
     if (keyword === 'action_on_unwanted_extensions') return numberSetting(read) === UNWANTED_ACTIONS.indexOf(sent as (typeof UNWANTED_ACTIONS)[number]);
     return String(read) === String(sent);
 };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const nonNegativeNumber = (value: unknown): number | null => {
+    const parsed = numberSetting(value);
+    return parsed !== null && parsed >= 0 ? parsed : null;
+};
+
+const DAY_MS = 86_400_000;
+const ISO_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const PLAIN_QUOTA = /^\d+(?:\.\d+)?(?:[ \t]*(?:[KMGTPE]i?B?|B))?$/i;
+const ALLOWED_STAGE_NAMES = new Set(['download', 'servers']);
+const MAX_DOWNLOAD_LOG_LINES = 50;
+/** Per-slot fenced JSON byte cap for `downloadLog` (further bounded across the page in `get_history`). */
+const MAX_DOWNLOAD_LOG_SLOT_BYTES = 4_096;
+/** Reserved bytes for the `Servers` stage when both `Download` and `Servers` are present. */
+const SERVERS_STAGE_RESERVE_BYTES = 1_024;
+
+function isValidDnsHostname(value: string): boolean {
+    const bare = value.endsWith('.') ? value.slice(0, -1) : value;
+    if (bare.length === 0 || bare.length > 253) return false;
+    return bare.split('.').every(label => DNS_LABEL.test(label));
+}
+
+function isValidServerHost(value: string): boolean {
+    if (isIP(value) !== 0 || isValidDnsHostname(value)) return true;
+    const bracketed = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(value);
+    if (bracketed !== null) {
+        const port = bracketed[2] === undefined ? 1 : Number(bracketed[2]);
+        return isIP(bracketed[1]!) === 6 && port >= 1 && port <= 65535;
+    }
+    const hostPort = /^([^:]+):(\d{1,5})$/.exec(value);
+    if (hostPort !== null) {
+        const port = Number(hostPort[2]);
+        return (isIP(hostPort[1]!) === 4 || isValidDnsHostname(hostPort[1]!)) && port >= 1 && port <= 65535;
+    }
+    return false;
+}
+
+const parseIsoDateUtcMs = (key: string): number | null => {
+    const match = ISO_DATE.exec(key);
+    if (match === null) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+    return date.getTime();
+};
+
+const formatIsoDateUtc = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+
+const hasValidDateEntry = (map: unknown, key: string): boolean =>
+    isRecord(map) && Object.hasOwn(map, key) && nonNegativeNumber(map[key]) !== null;
+
+/**
+ * Sums a SABnzbd `YYYY-MM-DD -> count` article map into total, 30-day and
+ * 7-day counters anchored on `endDateMs` (so every window spans exactly 7 or
+ * 30 calendar dates) and multi-year daily maps never enter model context.
+ */
+function aggregateArticleCounters(raw: unknown, endDateMs: number): SabArticleWindowStats | undefined {
+    if (!isRecord(raw)) return undefined;
+    const entries = Object.entries(raw);
+    if (entries.length === 0) return { total: 0, last_30_days: 0, last_7_days: 0 };
+
+    const cutoff30 = endDateMs - 29 * DAY_MS;
+    const cutoff7 = endDateMs - 6 * DAY_MS;
+
+    let total = 0;
+    let last30 = 0;
+    let last7 = 0;
+    let sawValid = false;
+
+    for (const [key, value] of entries) {
+        const dateMs = parseIsoDateUtcMs(key);
+        if (dateMs === null) continue;
+        const count = nonNegativeNumber(value);
+        if (count === null) continue;
+        sawValid = true;
+        total += count;
+        if (dateMs <= endDateMs) {
+            if (dateMs >= cutoff30) last30 += count;
+            if (dateMs >= cutoff7) last7 += count;
+        }
+    }
+
+    return sawValid ? { total, last_30_days: last30, last_7_days: last7 } : undefined;
+}
+
+/**
+ * Resolves one shared `endDateMs` anchor for an entire `mode=server_stats`
+ * response so every provider on one SABnzbd instance shares the exact same
+ * 7-day and 30-day calendar windows.
+ *
+ * SABnzbd initializes new daily bins for active (enabled) servers using its
+ * local date. We inspect enabled servers' recent bins in order `tomorrow` UTC
+ * (east-of-UTC hosts), `today` UTC, then `yesterday` UTC (west-of-UTC hosts
+ * just after UTC midnight), falling back to `today` UTC when no enabled server
+ * has a recent bin so disabled providers cannot pull the window backward.
+ */
+function resolveStatsEndDateMs(
+    statsMap: Record<string, unknown>,
+    enabledNames: ReadonlySet<string>,
+    nowMs: number
+): number {
+    const now = new Date(nowMs);
+    const todayUtcMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    if (enabledNames.size === 0) return todayUtcMs;
+
+    const tomorrowUtcMs = todayUtcMs + DAY_MS;
+    const yesterdayUtcMs = todayUtcMs - DAY_MS;
+    const tomorrowKey = formatIsoDateUtc(tomorrowUtcMs);
+    const todayKey = formatIsoDateUtc(todayUtcMs);
+    const yesterdayKey = formatIsoDateUtc(yesterdayUtcMs);
+
+    const hasDate = (dateKey: string): boolean => {
+        for (const name of enabledNames) {
+            if (!Object.hasOwn(statsMap, name)) continue;
+            const raw = statsMap[name];
+            if (!isRecord(raw)) continue;
+            const rawFailed = raw.articles_failed !== undefined ? raw.articles_failed : raw.articles_success;
+            if (
+                hasValidDateEntry(raw.daily, dateKey) ||
+                hasValidDateEntry(raw.articles_tried, dateKey) ||
+                hasValidDateEntry(rawFailed, dateKey)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (hasDate(tomorrowKey)) return tomorrowUtcMs;
+    if (hasDate(todayKey)) return todayUtcMs;
+    if (hasDate(yesterdayKey)) return yesterdayUtcMs;
+    return todayUtcMs;
+}
+
+/**
+ * Summarizes one server's `mode=server_stats` entry.
+ *
+ * SABnzbd API quirk: before 5.2.0, `mode=server_stats` reported **failed**
+ * article counts under the misnamed key `articles_success` (fixed in 5.2.0 by
+ * renaming the key to `articles_failed`). Both upstream spellings are read as
+ * failure counts, and `articles_success` is derived as `tried - failed` over
+ * the exact same windows.
+ */
+function summarizeServerStats(raw: unknown, endDateMs: number): SabServerStats | undefined {
+    if (!isRecord(raw)) return undefined;
+    const total = nonNegativeNumber(raw.total);
+    const month = nonNegativeNumber(raw.month);
+    const week = nonNegativeNumber(raw.week);
+    const day = nonNegativeNumber(raw.day);
+    const rawFailed = raw.articles_failed !== undefined ? raw.articles_failed : raw.articles_success;
+
+    const articles_tried = aggregateArticleCounters(raw.articles_tried, endDateMs);
+    const articles_failed = aggregateArticleCounters(rawFailed, endDateMs);
+    const articles_success =
+        articles_tried !== undefined && articles_failed !== undefined
+            ? {
+                  total: Math.max(0, articles_tried.total - articles_failed.total),
+                  last_30_days: Math.max(0, articles_tried.last_30_days - articles_failed.last_30_days),
+                  last_7_days: Math.max(0, articles_tried.last_7_days - articles_failed.last_7_days)
+              }
+            : undefined;
+
+    if (
+        total === null &&
+        month === null &&
+        week === null &&
+        day === null &&
+        articles_tried === undefined &&
+        articles_failed === undefined
+    ) {
+        return undefined;
+    }
+    return {
+        total,
+        month,
+        week,
+        day,
+        ...(articles_tried === undefined ? {} : { articles_tried }),
+        ...(articles_success === undefined ? {} : { articles_success }),
+        ...(articles_failed === undefined ? {} : { articles_failed })
+    };
+}
+
+/**
+ * Strictly validates a Usenet server host. Accepts a plain hostname/IP
+ * (optionally with `:port`), a bare `scheme://authority` (with optional single
+ * trailing `/`, rejecting raw `?`, `#`, or path segments such as `/..`), or a
+ * schemeless `userinfo@host` authority (rejecting path/query prefixes),
+ * dropping any userinfo and returning `null` for anything else.
+ */
+function sanitizeServerHost(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = stripDangerous(raw).trim();
+    if (trimmed === '') return null;
+    if (isValidServerHost(trimmed)) return trimmed;
+
+    // Scheme-prefixed authority validated before any URL normalization so raw `?`, `#`,
+    // `\`, or `/foo/..` cannot slip through.
+    const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\/(.*)$/i.exec(trimmed);
+    if (schemeMatch !== null) {
+        const rest = schemeMatch[1]!;
+        if (rest.includes('?') || rest.includes('#') || rest.includes('\\')) return null;
+        const authority = rest.endsWith('/') ? rest.slice(0, -1) : rest;
+        if (authority === '' || authority.includes('/')) return null;
+        const at = authority.lastIndexOf('@');
+        const hostPart = at === -1 ? authority : authority.slice(at + 1);
+        return isValidServerHost(hostPart) ? hostPart : null;
+    }
+
+    // Schemeless authority: reject query, fragment, and backslash markers outright.
+    if (trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('\\')) return null;
+    const at = trimmed.lastIndexOf('@');
+    if (at === -1) return null;
+    const beforeAt = trimmed.slice(0, at);
+    const afterAt = trimmed.slice(at + 1);
+    if (!isValidServerHost(afterAt)) return null;
+    // Allow `/` inside a password only when an explicit `user:` prefix precedes it,
+    // rejecting path-like prefixes such as `evil.example/dir/@host`.
+    const slash = beforeAt.indexOf('/');
+    const colon = beforeAt.indexOf(':');
+    if (slash !== -1 && (colon === -1 || slash < colon)) return null;
+    return afterAt;
+}
+
+/**
+ * Scrubs URLs from a server `name` or `displayname` before escape-safe fencing,
+ * since SABnzbd defaults a new server's name from its host. Credentials live on
+ * separate dropped keys (`username`, `password`, `notes`) outside the 12-field
+ * allowlist; schemeless free-text userinfo heuristics are intentionally omitted.
+ */
+function sanitizeServerLabel(raw: string, service: string, field: 'server.name' | 'server.displayname'): string {
+    return fenceLineWithinBytes(scrubUrls(stripDangerous(raw)), service, field, Number.POSITIVE_INFINITY)?.fenced ?? '';
+}
+
+function sanitizeExpireDate(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = stripDangerous(raw).trim();
+    if (trimmed === '' || parseIsoDateUtcMs(trimmed) === null) return null;
+    return trimmed;
+}
+
+function sanitizeQuota(raw: unknown): string | null {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return String(raw);
+    if (typeof raw !== 'string') return null;
+    const trimmed = stripDangerous(raw).trim();
+    if (trimmed === '' || !PLAIN_QUOTA.test(trimmed)) return null;
+    return trimmed;
+}
+
+type ProjectedServer = { lookupName: string; config: SabServerConfig };
+
+/**
+ * Projects one SABnzbd server config object strictly through the 12-field
+ * non-secret allowlist. Credentials (`username`, `password`), `notes`, and any
+ * unrecognised keys are never read or copied.
+ */
+function projectServerConfig(entry: Record<string, unknown>, fallbackName: string, service: string): ProjectedServer {
+    // Preserve the exact untrimmed upstream server name for `server_stats` lookup
+    // and structured output, falling back to `fallbackName` when blank.
+    const lookupName =
+        typeof entry.name === 'string' && entry.name.trim() !== '' ? entry.name : fallbackName;
+    const rawDisplay = typeof entry.displayname === 'string' ? entry.displayname.trim() : '';
+    const fencedDisplay = rawDisplay === '' ? '' : sanitizeServerLabel(rawDisplay, service, 'server.displayname');
+    return {
+        lookupName,
+        config: {
+            name: lookupName === '' ? '' : sanitizeServerLabel(lookupName, service, 'server.name'),
+            displayname: fencedDisplay === '' ? null : fencedDisplay,
+            host: sanitizeServerHost(entry.host),
+            port: numberSetting(entry.port),
+            ssl: boolSetting(entry.ssl),
+            enable: boolSetting(entry.enable),
+            priority: numberSetting(entry.priority),
+            connections: numberSetting(entry.connections),
+            optional: boolSetting(entry.optional),
+            retention: numberSetting(entry.retention),
+            expire_date: sanitizeExpireDate(entry.expire_date),
+            quota: sanitizeQuota(entry.quota)
+        }
+    };
+}
+
+/** Slices without leaving a lone UTF-16 high surrogate at the end. */
+function cutSurrogateSafe(value: string, length: number): string {
+    const out = value.slice(0, length);
+    const last = out.charCodeAt(out.length - 1);
+    return last >= 0xd800 && last <= 0xdbff ? out.slice(0, -1) : out;
+}
+
+/** Exact length `fenceText` produces after `<`/`>` escaping (before truncation). */
+function fenceEscapedLength(value: string): number {
+    let extra = 0;
+    for (let i = 0; i < value.length; i += 1) {
+        const ch = value[i];
+        if (ch === '<' || ch === '>') extra += 5;
+    }
+    return value.length + extra;
+}
+
+/**
+ * Fences one untrusted line and binary-searches a surrogate-safe prefix when
+ * either `fenceText`'s internal `FENCE_MAX_LENGTH` cap or `maxJsonBytes` would
+ * be exceeded, so `<`/`>` escapes (`\u003c`/`\u003e`) are never cut mid-escape.
+ */
+function fenceLineWithinBytes(
+    text: string,
+    service: string,
+    field: string,
+    maxJsonBytes: number
+): { fenced: string; jsonBytes: number; truncated: boolean } | null {
+    if (text === '') return null;
+    const escapedLen = fenceEscapedLength(text);
+    if (escapedLen <= FENCE_MAX_LENGTH) {
+        const full = fenceText(text, { service, field });
+        if (full === '') return null;
+        const fullBytes = Buffer.byteLength(JSON.stringify(full), 'utf8');
+        if (fullBytes <= maxJsonBytes) return { fenced: full, jsonBytes: fullBytes, truncated: false };
+    }
+
+    const suffix = '…[truncated]';
+    const minFenced = fenceText(suffix, { service, field });
+    const minBytes = Buffer.byteLength(JSON.stringify(minFenced), 'utf8');
+    if (minBytes > maxJsonBytes) return null;
+
+    let lo = 0;
+    let hi = text.length;
+    let best = minFenced;
+    let bestBytes = minBytes;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const prefix = cutSurrogateSafe(text, mid).trimEnd();
+        if (fenceEscapedLength(prefix) + suffix.length > FENCE_MAX_LENGTH) {
+            hi = mid - 1;
+            continue;
+        }
+        const candidate = fenceText(`${prefix}${suffix}`, { service, field });
+        const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+        if (bytes <= maxJsonBytes) {
+            best = candidate;
+            bestBytes = bytes;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return { fenced: best, jsonBytes: bestBytes, truncated: true };
+}
+
+/**
+ * Extracts only the `Download` and `Servers` stages from SABnzbd's history
+ * `stage_log`, dropping `Source` (which often holds indexer URLs with API keys)
+ * and post-processing stages. Reconstructs SABnzbd's semicolon-split actions
+ * and normalizes `<br>` breaks to newlines before scrubbing URLs, then caps
+ * both line count and fenced JSON byte budget per slot (with page-level
+ * budgeting applied in `get_history`).
+ */
+function extractDownloadLog(
+    stageLog: unknown,
+    service: string
+): { lines: string[]; serversStart?: number } | undefined {
+    if (!Array.isArray(stageLog)) return undefined;
+    const stages: Array<{ name: string; parts: string[] }> = [];
+    for (const stage of stageLog) {
+        if (!isRecord(stage)) continue;
+        const name = typeof stage.name === 'string' ? stage.name.trim().toLowerCase() : '';
+        if (!ALLOWED_STAGE_NAMES.has(name)) continue;
+        if (!Array.isArray(stage.actions)) continue;
+        const rawActions = stage.actions.filter((a): a is string => typeof a === 'string');
+        if (rawActions.length === 0) continue;
+        const reconstructed = stripDangerous(rawActions.join(';')).replace(/<br\s*\/?>/gi, '\n');
+        const parts = scrubUrls(reconstructed)
+            .split(/[;\n]+/)
+            .map(p => p.trim())
+            .filter(p => p !== '');
+        if (parts.length > 0) stages.push({ name, parts });
+    }
+    if (stages.length === 0) return undefined;
+
+    const hasServersStage = stages.some(s => s.name === 'servers');
+    const lines: string[] = [];
+    const lineBytes: number[] = [];
+    const lineRaw: string[] = [];
+    const marker = fenceText('…[truncated]', { service, field: 'stage_log' });
+    const markerJsonBytes = Buffer.byteLength(JSON.stringify(marker), 'utf8');
+    // Start at 2 bytes for JSON array brackets `[]`.
+    let usedBytes = 2;
+
+    const appendOmissionMarker = (budgetLimit: number, maxLines: number, stageStartIndex: number): void => {
+        if (lines.length === 0) {
+            if (2 + markerJsonBytes <= budgetLimit) {
+                lines.push(marker);
+                lineBytes.push(markerJsonBytes);
+                lineRaw.push('');
+                usedBytes = 2 + markerJsonBytes;
+            }
+            return;
+        }
+        if (lines[lines.length - 1]!.endsWith('…[truncated]<</>>')) return;
+        const addCost = markerJsonBytes + 1;
+        if (lines.length < maxLines && usedBytes + addCost <= budgetLimit) {
+            lines.push(marker);
+            lineBytes.push(markerJsonBytes);
+            lineRaw.push('');
+            usedBytes += addCost;
+            return;
+        }
+        while (lines.length > 0) {
+            if (lines[lines.length - 1]!.endsWith('…[truncated]<</>>')) return;
+            // Before popping the sole remaining line of the current stage (for example,
+            // a long first `Servers` entry that filled the reserved block), shorten it
+            // in place so its provider prefix and truncation marker both survive.
+            if (lines.length === stageStartIndex + 1) {
+                const lastIdx = lines.length - 1;
+                const lastBytes = lineBytes[lastIdx]!;
+                const shortened = fenceLineWithinBytes(lineRaw[lastIdx]!, service, 'stage_log', lastBytes - 1);
+                if (shortened !== null) {
+                    lines[lastIdx] = shortened.fenced;
+                    lineBytes[lastIdx] = shortened.jsonBytes;
+                    usedBytes = usedBytes - lastBytes + shortened.jsonBytes;
+                    return;
+                }
+            }
+            const removed = lineBytes.pop()!;
+            lines.pop();
+            lineRaw.pop();
+            usedBytes -= removed + (lines.length > 0 ? 1 : 0);
+            const replaceCost = markerJsonBytes + (lines.length > 0 ? 1 : 0);
+            if (usedBytes + replaceCost <= budgetLimit) {
+                lines.push(marker);
+                lineBytes.push(markerJsonBytes);
+                lineRaw.push('');
+                usedBytes += replaceCost;
+                return;
+            }
+        }
+    };
+
+    // Reserve 1,024 bytes and 2 line slots for `Servers` whenever both `Download` and
+    // `Servers` are present, so at least one provider line plus a truncation marker always
+    // survive even when `Download` has 49+ lines or multibyte text.
+    let remainingServersStages = stages.filter(s => s.name === 'servers').length;
+    let serversStartIndex: number | undefined;
+    for (const stage of stages) {
+        const reserveForLaterServers = stage.name === 'download' && hasServersStage && remainingServersStages > 0;
+        if (stage.name === 'servers') remainingServersStages -= 1;
+        const stageByteLimit = reserveForLaterServers
+            ? MAX_DOWNLOAD_LOG_SLOT_BYTES - SERVERS_STAGE_RESERVE_BYTES
+            : MAX_DOWNLOAD_LOG_SLOT_BYTES;
+        const stageLineLimit = reserveForLaterServers ? MAX_DOWNLOAD_LOG_LINES - 2 : MAX_DOWNLOAD_LOG_LINES;
+        const stageStartIndex = lines.length;
+        const protectIndex =
+            stage.name === 'servers' && serversStartIndex !== undefined ? serversStartIndex : stageStartIndex;
+
+        let hitStageLimit = false;
+        for (const cleaned of stage.parts) {
+            const comma = lines.length > 0 ? 1 : 0;
+            const available = stageByteLimit - usedBytes - comma;
+            if (lines.length >= stageLineLimit || available <= 0) {
+                appendOmissionMarker(stageByteLimit, stageLineLimit, protectIndex);
+                hitStageLimit = true;
+                break;
+            }
+            const fitted = fenceLineWithinBytes(cleaned, service, 'stage_log', available);
+            if (fitted === null) {
+                appendOmissionMarker(stageByteLimit, stageLineLimit, protectIndex);
+                hitStageLimit = true;
+                break;
+            }
+            if (stage.name === 'servers' && serversStartIndex === undefined) {
+                serversStartIndex = lines.length;
+            }
+            lines.push(fitted.fenced);
+            lineBytes.push(fitted.jsonBytes);
+            lineRaw.push(cleaned);
+            usedBytes += fitted.jsonBytes + comma;
+        }
+        if (hitStageLimit && !reserveForLaterServers) break;
+    }
+    if (lines.length === 0) return undefined;
+    return {
+        lines,
+        ...(serversStartIndex !== undefined && serversStartIndex < lines.length
+            ? { serversStart: serversStartIndex }
+            : {})
+    };
+}
 
 export class SabnzbdAdapter
     implements
@@ -478,8 +980,8 @@ export class SabnzbdAdapter
     }
 
     /**
-     * One keyword per request, so a response can never carry anything beyond the
-     * whitelist: no server, password or API key is ever in what this reads.
+     * One keyword per request, so the `misc` read never returns API keys or
+     * passwords outside the allowlisted keywords.
      */
     async getClientSettings(): Promise<SabClientSettingsRead> {
         const values = await Promise.all(SETTING_KEYWORDS.map(keyword => this.#setting(keyword)));
@@ -489,6 +991,7 @@ export class SabnzbdAdapter
         const option = of('history_retention_option');
         return {
             fail_hopeless_jobs: boolSetting(of('fail_hopeless_jobs')),
+            pre_check: boolSetting(of('pre_check')),
             unwanted_extensions: listSetting(of('unwanted_extensions')),
             unwanted_extensions_mode: mode === 0 ? 'blacklist' : mode === 1 ? 'whitelist' : null,
             action_on_unwanted_extensions: action === null ? null : (UNWANTED_ACTIONS[action] ?? null),
@@ -496,6 +999,97 @@ export class SabnzbdAdapter
             history_retention_option: typeof option === 'string' && option !== '' ? option : null,
             history_retention_number: numberSetting(of('history_retention_number'))
         };
+    }
+
+    /**
+     * Reads `mode=get_config&section=servers` and merges compact per-server
+     * usage from `mode=server_stats` (joined by SABnzbd's raw server `name`).
+     *
+     * Security boundary: `get_config&section=servers` returns server `username`,
+     * `notes`, and (masked on recent SABnzbd versions, or plaintext on older
+     * builds) `password`. This method projects every entry immediately through
+     * the 12-field allowlist in memory, never logs raw payloads, and drops
+     * upstream body text and causes on error paths.
+     */
+    async getClientServers(): Promise<SabClientServersResult> {
+        const [projected, statsMap] = await Promise.all([this.#readProjectedServers(), this.#readServerStatsSafe()]);
+        const enabledNames = new Set(
+            projected.filter(p => p.config.enable === true && p.lookupName !== '').map(p => p.lookupName)
+        );
+        const endDateMs = statsMap === undefined ? undefined : resolveStatsEndDateMs(statsMap, enabledNames, Date.now());
+        const servers = projected.map(({ lookupName, config }) => {
+            const rawStats =
+                lookupName !== '' && statsMap !== undefined && Object.hasOwn(statsMap, lookupName)
+                    ? statsMap[lookupName]
+                    : undefined;
+            const stats = endDateMs === undefined ? undefined : summarizeServerStats(rawStats, endDateMs);
+            return stats === undefined ? config : { ...config, stats };
+        });
+        return {
+            servers,
+            ...(statsMap === undefined ? { statsUnavailable: true as const } : {})
+        };
+    }
+
+    /**
+     * Reads `mode=get_config&section=servers` and projects every entry through
+     * the 12-field allowlist immediately before returning, so raw credential
+     * payloads never outlive this method even while `server_stats` is in flight.
+     */
+    async #readProjectedServers(): Promise<ProjectedServer[]> {
+        let body: unknown;
+        try {
+            body = await this.#http.get<unknown>('/api?mode=get_config&section=servers&output=json');
+        } catch (err) {
+            if (err instanceof ServiceError) {
+                throw new ServiceError(
+                    err.kind,
+                    this.id,
+                    `SABnzbd did not return server settings (${err.status === undefined ? err.kind : `HTTP ${err.status}`})`,
+                    {
+                        remedy:
+                            err.kind === 'AuthFailed' && err.remedy !== undefined
+                                ? err.remedy
+                                : 'Check that SABnzbd is running and reachable, then try again.',
+                        ...(err.status === undefined ? {} : { status: err.status })
+                    }
+                );
+            }
+            throw new ServiceError('UpstreamError', this.id, 'SABnzbd did not return server settings', {
+                remedy: 'Check that SABnzbd is running and reachable, then try again.'
+            });
+        }
+        if (!isRecord(body) || body.status === false) {
+            throw new ServiceError('UpstreamError', this.id, 'mode=get_config&section=servers was refused', {
+                remedy: 'Check the API key and that SABnzbd is running.'
+            });
+        }
+        const config = body.config;
+        if (!isRecord(config)) {
+            throw new ServiceError('UpstreamError', this.id, 'mode=get_config&section=servers returned no config object');
+        }
+        const raw = config.servers;
+        // A fresh SABnzbd with no configured servers returns `{"config": {}}`.
+        if (raw === undefined) return [];
+        if (Array.isArray(raw)) {
+            return raw.filter(isRecord).map(entry => projectServerConfig(entry, '', this.id));
+        }
+        if (isRecord(raw)) {
+            return Object.entries(raw)
+                .filter((pair): pair is [string, Record<string, unknown>] => isRecord(pair[1]))
+                .map(([key, entry]) => projectServerConfig(entry, key, this.id));
+        }
+        throw new ServiceError('UpstreamError', this.id, 'mode=get_config&section=servers returned no servers list');
+    }
+
+    async #readServerStatsSafe(): Promise<Record<string, unknown> | undefined> {
+        try {
+            const body = await this.#read<unknown>('/api?mode=server_stats&output=json');
+            if (!isRecord(body) || !isRecord(body.servers)) return undefined;
+            return body.servers;
+        } catch {
+            return undefined;
+        }
     }
 
     async #setting(keyword: SettingKeyword): Promise<unknown> {
@@ -696,6 +1290,16 @@ export class SabnzbdAdapter
                 if (opts.since !== undefined && instantOf(at) < instantOf(opts.since)) return [];
 
                 const status = (s.status ?? '').toLowerCase();
+                const reason =
+                    typeof s.fail_message === 'string' && s.fail_message !== ''
+                        ? fenceLineWithinBytes(
+                              scrubUrls(stripDangerous(s.fail_message)),
+                              this.id,
+                              'fail_message',
+                              Number.POSITIVE_INFINITY
+                          )?.fenced
+                        : undefined;
+                const extractedLog = status === 'failed' ? extractDownloadLog(s.stage_log, this.id) : undefined;
                 return [
                     {
                         service: this.id,
@@ -704,9 +1308,15 @@ export class SabnzbdAdapter
                         event: status === 'completed' ? 'imported' : status === 'failed' ? 'failed' : 'unknown',
                         rawEvent: s.status ?? 'unknown',
                         title: fenceText(s.name ?? '', { service: this.id, field: 'name' }),
-                        ...(s.fail_message
-                            ? { reason: fenceText(s.fail_message, { service: this.id, field: 'fail_message' }) }
-                            : {})
+                        ...(reason === undefined ? {} : { reason }),
+                        ...(extractedLog === undefined
+                            ? {}
+                            : {
+                                  downloadLog: extractedLog.lines,
+                                  ...(extractedLog.serversStart === undefined
+                                      ? {}
+                                      : { downloadLogServersStart: extractedLog.serversStart })
+                              })
                     }
                 ];
             });

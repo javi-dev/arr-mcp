@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { KeyedServiceConfig } from '../src/config/schema.ts';
 import { SabnzbdAdapter } from '../src/services/sabnzbd.ts';
 import { MAX_BODY_BYTES } from '../src/app.ts';
@@ -16,6 +18,7 @@ const config = (over: Record<string, unknown> = {}) =>
 
 const SETTINGS: Record<string, unknown> = {
     fail_hopeless_jobs: 1,
+    pre_check: 0,
     unwanted_extensions: ['exe'],
     unwanted_extensions_mode: 0,
     action_on_unwanted_extensions: 1,
@@ -24,7 +27,92 @@ const SETTINGS: Record<string, unknown> = {
     history_retention_number: 1
 };
 
-function harness(opts: { stores?: boolean; refuses?: string; breaksOn?: string; addStatus?: boolean; addRefusal?: string; extra?: ServiceAdapter[]; over?: Record<string, unknown> } = {}) {
+const SERVER_USER = 'usenet-secret-user';
+const SERVER_PASS = 'usenet-secret-password-9876';
+const SERVER_NOTES = 'private-billing-note-do-not-leak';
+
+const DEFAULT_SERVERS = [
+    {
+        name: 'news1.example.test',
+        displayname: 'Primary Provider',
+        host: 'news.shared.example.test',
+        port: 563,
+        ssl: 1,
+        enable: 1,
+        priority: 0,
+        connections: 20,
+        optional: 0,
+        retention: 3000,
+        expire_date: '2027-01-15',
+        quota: '',
+        username: SERVER_USER,
+        password: SERVER_PASS,
+        notes: SERVER_NOTES,
+        extra_secret: 'should-be-dropped'
+    },
+    {
+        name: 'block-backup',
+        displayname: 'Block Backup',
+        host: 'news.shared.example.test',
+        port: 563,
+        ssl: true,
+        enable: true,
+        priority: 10,
+        connections: 8,
+        optional: true,
+        retention: 4000,
+        expire_date: '',
+        quota: '500G',
+        username: `${SERVER_USER}-2`,
+        password: `${SERVER_PASS}-2`,
+        notes: `${SERVER_NOTES}-2`
+    }
+];
+
+const DEFAULT_SERVER_STATS = {
+    total: 15_000_000_000,
+    month: 3_000_000_000,
+    week: 1_000_000_000,
+    day: 250_000_000,
+    servers: {
+        // SABnzbd 5.2+ spelling (`articles_failed`).
+        'news1.example.test': {
+            total: 12_000_000_000,
+            month: 2_500_000_000,
+            week: 800_000_000,
+            day: 200_000_000,
+            daily: { '2026-12-07': 200_000_000, '2026-11-01': 1_000_000_000 },
+            articles_tried: { '2026-12-07': 1000, '2026-12-02': 500, '2026-11-20': 200, '2025-01-01': 9000 },
+            articles_failed: { '2026-12-07': 50, '2026-12-02': 20, '2026-11-20': 10, '2025-01-01': 500 }
+        },
+        // Pre-5.2 SABnzbd spelling (misnamed `articles_success`, actually failure counts).
+        'block-backup': {
+            total: 3_000_000_000,
+            month: 500_000_000,
+            week: 200_000_000,
+            day: 50_000_000,
+            daily: { '2026-12-07': 50_000_000 },
+            articles_tried: { '2026-12-07': 50, '2026-11-20': 10 },
+            articles_success: { '2026-12-07': 5, '2026-11-20': 2 }
+        }
+    }
+};
+
+function harness(
+    opts: {
+        stores?: boolean;
+        refuses?: string;
+        breaksOn?: string;
+        addStatus?: boolean;
+        addRefusal?: string;
+        extra?: ServiceAdapter[];
+        over?: Record<string, unknown>;
+        servers?: unknown;
+        serversResponse?: () => Response;
+        serverStats?: unknown;
+        serverStatsResponse?: () => Response;
+    } = {}
+) {
     const settings = { ...SETTINGS };
     const requests: URL[] = [];
     const addresses: string[] = [];
@@ -36,13 +124,21 @@ function harness(opts: { stores?: boolean; refuses?: string; breaksOn?: string; 
         if (init?.body instanceof FormData) uploadHeaders.push(new Headers(init.headers));
         if (typeof init?.body === 'string') for (const [key, value] of new URLSearchParams(init.body)) url.searchParams.set(key, value);
         requests.push(url);
+        const section = url.searchParams.get('section') ?? '';
         const keyword = url.searchParams.get('keyword') ?? '';
         if (keyword === opts.breaksOn && url.searchParams.get('mode') === 'set_config') return jsonResponse({ error: 'broken' }, 500);
         switch (url.searchParams.get('mode')) {
             case 'get_cats':
                 return jsonResponse({ categories: ['*', 'movies', 'tv'] });
             case 'get_config':
+                if (section === 'servers') {
+                    if (opts.serversResponse !== undefined) return opts.serversResponse();
+                    return jsonResponse({ config: { servers: opts.servers ?? DEFAULT_SERVERS } });
+                }
                 return jsonResponse({ config: { misc: { [keyword]: settings[keyword] } } });
+            case 'server_stats':
+                if (opts.serverStatsResponse !== undefined) return opts.serverStatsResponse();
+                return jsonResponse(opts.serverStats ?? DEFAULT_SERVER_STATS);
             case 'set_config': {
                 const value = url.searchParams.get('value') ?? '';
                 if (opts.stores !== false && keyword !== opts.refuses) settings[keyword] = keyword === 'unwanted_extensions' || keyword === 'cleanup_list' ? value.split(',').filter(v => v !== '') : value;
@@ -190,28 +286,689 @@ describe('add_nzb', () => {
 });
 
 describe('get_client_settings', () => {
-    it('reads the listed settings and nothing else', async () => {
-        const h = harness();
-        const { structuredContent } = await h.call('get_client_settings', {});
-        expect((structuredContent as unknown as { settings: unknown }).settings).toEqual({
-            fail_hopeless_jobs: true,
-            unwanted_extensions: ['exe'],
-            unwanted_extensions_mode: 'blacklist',
-            action_on_unwanted_extensions: 'pause',
-            cleanup_list: ['nfo'],
-            history_retention_option: 'all',
-            history_retention_number: 1
-        });
+    it('reads allowlisted misc settings (including pre_check), allowlisted server config, and compact stats without leaking secrets', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-12-07T12:00:00Z'));
+            const h = harness();
+            const result = await h.call('get_client_settings', {});
+            const sc = result.structuredContent as unknown as {
+                settings: unknown;
+                servers: Record<string, unknown>[];
+            };
+            expect(sc.settings).toEqual({
+                fail_hopeless_jobs: true,
+                pre_check: false,
+                unwanted_extensions: ['exe'],
+                unwanted_extensions_mode: 'blacklist',
+                action_on_unwanted_extensions: 'pause',
+                cleanup_list: ['nfo'],
+                history_retention_option: 'all',
+                history_retention_number: 1
+            });
+
+            // Two servers share the same host, yet each joins its own stats by raw server name.
+            expect(sc.servers).toHaveLength(2);
+            expect(sc.servers[0]).toEqual({
+                name: '<<untrusted:sabnzbd.server.name>>news1.example.test<</>>',
+                displayname: '<<untrusted:sabnzbd.server.displayname>>Primary Provider<</>>',
+                host: 'news.shared.example.test',
+                port: 563,
+                ssl: true,
+                enable: true,
+                priority: 0,
+                connections: 20,
+                optional: false,
+                retention: 3000,
+                expire_date: '2027-01-15',
+                quota: null,
+                stats: {
+                    total: 12_000_000_000,
+                    month: 2_500_000_000,
+                    week: 800_000_000,
+                    day: 200_000_000,
+                    articles_tried: { total: 10_700, last_30_days: 1_700, last_7_days: 1_500 },
+                    articles_success: { total: 10_120, last_30_days: 1_620, last_7_days: 1_430 },
+                    articles_failed: { total: 580, last_30_days: 80, last_7_days: 70 }
+                }
+            });
+            expect(sc.servers[1]).toEqual({
+                name: '<<untrusted:sabnzbd.server.name>>block-backup<</>>',
+                displayname: '<<untrusted:sabnzbd.server.displayname>>Block Backup<</>>',
+                host: 'news.shared.example.test',
+                port: 563,
+                ssl: true,
+                enable: true,
+                priority: 10,
+                connections: 8,
+                optional: true,
+                retention: 4000,
+                expire_date: null,
+                quota: '500G',
+                stats: {
+                    total: 3_000_000_000,
+                    month: 500_000_000,
+                    week: 200_000_000,
+                    day: 50_000_000,
+                    articles_tried: { total: 60, last_30_days: 60, last_7_days: 50 },
+                    articles_success: { total: 53, last_30_days: 53, last_7_days: 45 },
+                    articles_failed: { total: 7, last_30_days: 7, last_7_days: 5 }
+                }
+            });
+
+            // Secrets, notes, extra fields, and raw daily maps must never survive.
+            const serialized = JSON.stringify(result);
+            expect(serialized).not.toContain(SERVER_USER);
+            expect(serialized).not.toContain(SERVER_PASS);
+            expect(serialized).not.toContain(SERVER_NOTES);
+            expect(serialized).not.toContain('should-be-dropped');
+            expect(serialized).not.toContain('"daily"');
+            expect(serialized).not.toContain('2026-12-02');
+            expect(serialized).not.toContain(API_KEY);
+            expect(result.content[0]?.text).toContain('Primary Provider');
+            expect(result.content[0]?.text).toContain('priority 10');
+            expect(result.content[0]?.text).toContain('quota 500G');
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
-    it('asks only for misc keywords, one at a time', async () => {
+    it('asks only for allowlisted misc keywords one at a time, plus section=servers and server_stats', async () => {
         const h = harness();
         await h.call('get_client_settings', {});
-        for (const request of h.sent('get_config')) {
-            expect(request.searchParams.get('section')).toBe('misc');
-            expect(Object.keys(SETTINGS)).toContain(request.searchParams.get('keyword'));
+        const miscCalls = h.sent('get_config').filter(r => r.searchParams.get('section') === 'misc');
+        const serverCalls = h.sent('get_config').filter(r => r.searchParams.get('section') === 'servers');
+        expect(miscCalls.map(r => r.searchParams.get('keyword')).sort()).toEqual(Object.keys(SETTINGS).sort());
+        expect(serverCalls).toHaveLength(1);
+        expect(serverCalls[0]!.searchParams.get('keyword')).toBeNull();
+        expect(h.sent('get_config')).toHaveLength(Object.keys(SETTINGS).length + 1);
+        expect(h.sent('server_stats')).toHaveLength(1);
+    });
+
+    it('aggregates the recorded multi-year server-stats fixture into compact counters without raw daily maps', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-08-05T12:00:00Z'));
+            const fixtureStats = JSON.parse(
+                readFileSync(join(import.meta.dirname, 'fixtures/sabnzbd/server-stats.json'), 'utf8')
+            ) as unknown;
+            const h = harness({
+                servers: [
+                    { name: 'news1.example.test', displayname: 'News 1', host: 'news1.example.test', port: 563, ssl: 1, enable: 1, priority: 0, connections: 20, optional: 0, retention: 0, expire_date: '', quota: '' },
+                    { name: 'news2.example.test', displayname: 'News 2', host: 'news2.example.test', port: 563, ssl: 1, enable: 1, priority: 1, connections: 10, optional: 1, retention: 0, expire_date: '', quota: '' }
+                ],
+                serverStats: fixtureStats
+            });
+            const result = await h.call('get_client_settings', {});
+            const sc = result.structuredContent as unknown as {
+                servers: {
+                    stats?: {
+                        total: number;
+                        articles_tried?: { total: number; last_30_days: number; last_7_days: number };
+                        articles_success?: { total: number; last_30_days: number; last_7_days: number };
+                        articles_failed?: { total: number; last_30_days: number; last_7_days: number };
+                    };
+                }[];
+            };
+            // Pre-5.2 SABnzbd fixture reports failed counts under `articles_success`;
+            // successes are derived as tried - failed.
+            expect(sc.servers[0]?.stats?.total).toBe(70_990_898_739_451);
+            expect(sc.servers[0]?.stats?.articles_tried?.total).toBe(92_028_717);
+            expect(sc.servers[0]?.stats?.articles_failed?.total).toBe(5_688_554);
+            expect(sc.servers[0]?.stats?.articles_success?.total).toBe(86_340_163);
+            expect(sc.servers[0]?.stats?.articles_tried?.last_7_days).toBeGreaterThan(0);
+            expect(sc.servers[0]?.stats?.articles_tried?.last_30_days).toBeGreaterThanOrEqual(
+                sc.servers[0]?.stats?.articles_tried?.last_7_days ?? 0
+            );
+            expect(sc.servers[1]?.stats?.articles_tried?.total).toBe(11_670_762);
+            expect(sc.servers[1]?.stats?.articles_failed?.total).toBe(4_606_340);
+            expect(sc.servers[1]?.stats?.articles_success?.total).toBe(7_064_422);
+            // Compact: the 342 KB multi-year fixture compresses to a couple KB.
+            expect(JSON.stringify(result).length).toBeLessThan(4_000);
+            expect(JSON.stringify(result)).not.toContain('2020-07-09');
+        } finally {
+            vi.useRealTimers();
         }
-        expect(h.sent('get_config')).toHaveLength(Object.keys(SETTINGS).length);
+    });
+
+    it('keeps recent article windows to exactly 7 and 30 calendar dates across all providers on one east-of-UTC instance', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-12-07T23:00:00Z'));
+            // Host is already on 2026-12-08 locally: primary logged 2026-12-08 while backup only has
+            // older history. Both providers must share the Dec 2..Dec 8 (7d) and Nov 9..Dec 8 (30d) windows.
+            const h = harness({
+                servers: [
+                    { name: 'east', displayname: 'east', host: 'news.example.test', port: 563, ssl: 1, enable: 1, priority: 0, connections: 8, optional: 0, retention: 0, expire_date: '', quota: '' },
+                    { name: 'east-backup', displayname: 'East Backup', host: 'news2.example.test', port: 563, ssl: 1, enable: 0, priority: 10, connections: 4, optional: 1, retention: 0, expire_date: '', quota: '' }
+                ],
+                serverStats: {
+                    servers: {
+                        east: {
+                            total: 1000,
+                            month: 100,
+                            week: 50,
+                            day: 10,
+                            articles_tried: {
+                                '2026-12-08': 10,
+                                '2026-12-02': 20,
+                                '2026-12-01': 100,
+                                '2026-11-09': 30,
+                                '2026-11-08': 200
+                            },
+                            articles_failed: {
+                                '2026-12-08': 1,
+                                '2026-12-02': 2,
+                                '2026-12-01': 10,
+                                '2026-11-09': 3,
+                                '2026-11-08': 20
+                            }
+                        },
+                        'east-backup': {
+                            total: 500,
+                            month: 50,
+                            week: 0,
+                            day: 0,
+                            articles_tried: {
+                                '2026-12-02': 15,
+                                '2026-12-01': 40,
+                                '2026-11-09': 5,
+                                '2026-11-08': 80
+                            },
+                            articles_failed: {
+                                '2026-12-02': 3,
+                                '2026-12-01': 4,
+                                '2026-11-09': 1,
+                                '2026-11-08': 8
+                            }
+                        }
+                    }
+                }
+            });
+            const result = await h.call('get_client_settings', {});
+            const servers = (result.structuredContent as unknown as { servers: { stats?: { articles_tried?: unknown; articles_failed?: unknown; articles_success?: unknown } }[] }).servers;
+            expect(servers[0]!.stats?.articles_tried).toEqual({ total: 360, last_30_days: 160, last_7_days: 30 });
+            expect(servers[0]!.stats?.articles_failed).toEqual({ total: 36, last_30_days: 16, last_7_days: 3 });
+            expect(servers[0]!.stats?.articles_success).toEqual({ total: 324, last_30_days: 144, last_7_days: 27 });
+            // Backup without a Dec 8 entry uses the same instance anchor and excludes Dec 1 from 7d and Nov 8 from 30d.
+            expect(servers[1]!.stats?.articles_tried).toEqual({ total: 140, last_30_days: 60, last_7_days: 15 });
+            expect(servers[1]!.stats?.articles_failed).toEqual({ total: 16, last_30_days: 8, last_7_days: 3 });
+            expect(servers[1]!.stats?.articles_success).toEqual({ total: 124, last_30_days: 52, last_7_days: 12 });
+            // `displayname === name` must not print a redundant `(name ...)` suffix for `east`,
+            // while `east-backup` has a distinct displayname so it prints `(name ...)`.
+            const lines = (result.content[0]?.text ?? '').split('\n');
+            const eastLine = lines.find(l => l.includes('east>>') || l.includes('>east<'));
+            const backupLine = lines.find(l => l.includes('East Backup'));
+            expect(eastLine).not.toContain('(name ');
+            expect(backupLine).toContain('(name <<untrusted:sabnzbd.server.name>>east-backup<</>>)');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('anchors west-of-UTC instances on yesterday UTC just after midnight so the 7th local day is not dropped', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-12-08T02:00:00Z'));
+            // Host is in UTC-5 (still 2026-12-07 21:00 locally): no 2026-12-08 bin exists yet,
+            // so the 7-day window anchors on 2026-12-07 and keeps Dec 1..Dec 7 (excluding Nov 30).
+            const h = harness({
+                servers: [
+                    { name: 'west', displayname: 'West', host: '2001:db8::1', port: 563, ssl: 1, enable: 1, priority: 0, connections: 8, optional: 0, retention: 0, expire_date: '', quota: '' }
+                ],
+                serverStats: {
+                    servers: {
+                        west: {
+                            total: 1000,
+                            month: 100,
+                            week: 50,
+                            day: 10,
+                            daily: { '2026-12-07': 10 },
+                            articles_tried: { '2026-12-07': 10, '2026-12-01': 20, '2026-11-30': 100 },
+                            articles_failed: { '2026-12-07': 1, '2026-12-01': 2, '2026-11-30': 10 }
+                        }
+                    }
+                }
+            });
+            const result = await h.call('get_client_settings', {});
+            const server = (result.structuredContent as unknown as { servers: { stats?: { articles_tried?: unknown; articles_failed?: unknown; articles_success?: unknown } }[] }).servers[0]!;
+            expect(server.stats?.articles_tried).toEqual({ total: 130, last_30_days: 130, last_7_days: 30 });
+            expect(server.stats?.articles_failed).toEqual({ total: 13, last_30_days: 13, last_7_days: 3 });
+            expect(server.stats?.articles_success).toEqual({ total: 117, last_30_days: 117, last_7_days: 27 });
+            // Bare IPv6 literals are bracketed when rendered with `:port`.
+            expect(result.content[0]?.text).toContain('[2001:db8::1]:563');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not let a disabled provider pull the recent window anchor away from enabled servers or UTC today', async () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date('2026-12-08T12:00:00Z'));
+            // Disabled-only provider with Dec 7 + Dec 1 bins falls back to UTC today (Dec 8),
+            // so 7d covers Dec 2..Dec 8 (10 attempts, excluding Dec 1) while still reporting disabled stats.
+            const disabledOnly = harness({
+                servers: [
+                    { name: 'disabled-only', displayname: 'Disabled Backup', host: 'news.example.test', port: 563, ssl: 1, enable: 0, priority: 10, connections: 4, optional: 1, retention: 0, expire_date: '', quota: '' }
+                ],
+                serverStats: {
+                    servers: {
+                        'disabled-only': {
+                            total: 1000,
+                            month: 100,
+                            week: 50,
+                            day: 0,
+                            daily: { '2026-12-07': 10 },
+                            articles_tried: { '2026-12-07': 10, '2026-12-01': 20 },
+                            articles_failed: { '2026-12-07': 1, '2026-12-01': 2 }
+                        }
+                    }
+                }
+            });
+            const disabledRes = await disabledOnly.call('get_client_settings', {});
+            const onlyServer = (disabledRes.structuredContent as unknown as { servers: { stats?: { articles_tried?: unknown } }[] }).servers[0]!;
+            expect(onlyServer.stats?.articles_tried).toEqual({ total: 30, last_30_days: 30, last_7_days: 10 });
+
+            // With an enabled provider on Dec 8 and a disabled provider holding a stale tomorrow bin (Dec 9),
+            // the disabled provider must not shift the window forward to Dec 9.
+            const mixed = harness({
+                servers: [
+                    { name: 'active', displayname: 'Active', host: 'news1.example.test', port: 563, ssl: 1, enable: 1, priority: 0, connections: 8, optional: 0, retention: 0, expire_date: '', quota: '' },
+                    { name: 'disabled-future', displayname: 'Disabled', host: 'news2.example.test', port: 563, ssl: 1, enable: 0, priority: 10, connections: 4, optional: 1, retention: 0, expire_date: '', quota: '' }
+                ],
+                serverStats: {
+                    servers: {
+                        active: {
+                            total: 1000,
+                            month: 100,
+                            week: 50,
+                            day: 10,
+                            daily: { '2026-12-08': 10 },
+                            articles_tried: { '2026-12-08': 10, '2026-12-02': 20 },
+                            articles_failed: { '2026-12-08': 0, '2026-12-02': 0 }
+                        },
+                        'disabled-future': {
+                            total: 500,
+                            month: 50,
+                            week: 20,
+                            day: 0,
+                            daily: { '2026-12-09': 1 },
+                            articles_tried: { '2026-12-09': 1, '2026-12-02': 5 },
+                            articles_failed: { '2026-12-09': 0, '2026-12-02': 0 }
+                        }
+                    }
+                }
+            });
+            const mixedRes = await mixed.call('get_client_settings', {});
+            const activeServer = (mixedRes.structuredContent as unknown as { servers: { stats?: { articles_tried?: unknown } }[] }).servers[0]!;
+            expect(activeServer.stats?.articles_tried).toEqual({ total: 30, last_30_days: 30, last_7_days: 30 });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('handles a fresh SABnzbd with no servers section ({"config": {}}) or an empty servers list', async () => {
+        for (const payload of [{ config: {} }, { config: { servers: [] } }]) {
+            const h = harness({ serversResponse: () => jsonResponse(payload) });
+            const result = await h.call('get_client_settings', {});
+            const sc = result.structuredContent as unknown as { settings: { pre_check: boolean }; servers: unknown[] };
+            expect(sc.settings.pre_check).toBe(false);
+            expect(sc.servers).toEqual([]);
+            expect(result.content[0]?.text).toContain('Servers: none');
+        }
+    });
+
+    it('joins server_stats by the exact untrimmed server name and keeps distinct names distinct in output', async () => {
+        const h = harness({
+            servers: [
+                { name: 'Server 1', displayname: 'Server One', host: 'news.example.test', port: 563, ssl: 1, enable: 1, priority: 0, connections: 4, optional: 0, retention: 0, expire_date: '', quota: '' },
+                { name: ' Server 1 ', displayname: 'Server One Spaced', host: 'news.example.test', port: 563, ssl: 1, enable: 1, priority: 1, connections: 4, optional: 1, retention: 0, expire_date: '', quota: '' }
+            ],
+            serverStats: {
+                servers: {
+                    'Server 1': { total: 111, month: 11, week: 1, day: 1 },
+                    ' Server 1 ': { total: 222, month: 22, week: 2, day: 2 }
+                }
+            }
+        });
+        const result = await h.call('get_client_settings', {});
+        const sc = result.structuredContent as unknown as { servers: { name: string; stats?: { total: number } }[] };
+        expect(sc.servers[0]?.name).toBe('<<untrusted:sabnzbd.server.name>>Server 1<</>>');
+        expect(sc.servers[1]?.name).toBe('<<untrusted:sabnzbd.server.name>> Server 1 <</>>');
+        expect(sc.servers[0]?.stats?.total).toBe(111);
+        expect(sc.servers[1]?.stats?.total).toBe(222);
+    });
+
+    it('accepts object-shaped config.servers and degrades gracefully when server_stats fails', async () => {
+        const h = harness({
+            servers: {
+                'primary-usenet': {
+                    displayname: 'Primary',
+                    host: 'news1.example.test',
+                    port: '563',
+                    ssl: 1,
+                    enable: 1,
+                    priority: 0,
+                    connections: 12,
+                    optional: 0,
+                    retention: 1500,
+                    expire_date: '',
+                    quota: '',
+                    username: SERVER_USER,
+                    password: SERVER_PASS
+                }
+            },
+            serverStatsResponse: () => jsonResponse({ status: false, error: 'unavailable' }, 500)
+        });
+        const result = await h.call('get_client_settings', {});
+        const sc = result.structuredContent as unknown as {
+            servers: { name: string; port: number; stats?: unknown }[];
+            degraded?: string[];
+        };
+        expect(sc.servers).toHaveLength(1);
+        expect(sc.servers[0]?.name).toBe('<<untrusted:sabnzbd.server.name>>primary-usenet<</>>');
+        expect(sc.servers[0]?.port).toBe(563);
+        expect(sc.servers[0]?.stats).toBeUndefined();
+        expect(sc.degraded).toEqual(['server_stats']);
+        expect(result.content[0]?.text).toContain('server stats could not be read');
+        expect(JSON.stringify(result)).not.toContain(SERVER_PASS);
+    });
+
+    it('validates hosts, dates, and quotas strictly, scrubs URLs in labels, avoids double ports, and rejects non-numeric coercions', async () => {
+        const h = harness({
+            servers: [
+                {
+                    name: `https://user:${SERVER_PASS}@news.example.test/path?apikey=${PASSKEY}`,
+                    displayname: 'Provider <script>alert(1)</script>',
+                    host: `user:pa/ss word ${SERVER_PASS}@news.example.test`,
+                    port: false,
+                    ssl: 1,
+                    enable: 1,
+                    priority: '   ',
+                    connections: [],
+                    optional: 0,
+                    retention: true,
+                    expire_date: `never https://billing.example.test/?token=${PASSKEY}`,
+                    quota: `unlimited https://billing.example.test/?apikey=${PASSKEY}`
+                },
+                {
+                    name: `nntps://user:${SERVER_PASS}@news.example.test:563`,
+                    displayname: 'Primary Server',
+                    host: `nntps://user:${SERVER_PASS}@news.example.test:563`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 1,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '0001-01-01',
+                    quota: '500\nGB'
+                },
+                {
+                    name: 'bad-host-encoded',
+                    displayname: 'Encoded Host',
+                    host: `user%3A${SERVER_PASS}%40news.example.test`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 2,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '2027-02-30',
+                    quota: -5
+                },
+                {
+                    name: 'bad-host-path-at',
+                    displayname: 'Bad Host Path At',
+                    host: 'evil.example/dir/@news.example.test',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 3,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: '1i'
+                },
+                {
+                    name: 'bad-host-query-at',
+                    displayname: 'Bad Host Query At',
+                    host: `evil.example/path?apikey=${PASSKEY}&email=a@news.example.test`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 4,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: '500iB'
+                },
+                {
+                    name: 'trailing-dot',
+                    displayname: 'News @ EU',
+                    host: 'news.example.test.',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 5,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: '500 GiB'
+                },
+                {
+                    name: 'Provider@Home',
+                    displayname: 'News@EU',
+                    host: 'nntps://news.example.test/foo/..',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 6,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'query-host',
+                    displayname: `${'<'.repeat(800)}😀`,
+                    host: 'nntps://news.example.test?',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 7,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'trailing-slash-host',
+                    displayname: 'Trailing Slash Host',
+                    host: 'nntps://news.example.test/',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 8,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'backslash-host',
+                    displayname: 'Backslash Host',
+                    host: 'https://other.example.test\\path@news.example.test',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 9,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: `user:${SERVER_PASS}@news.example.test`,
+                    quota: `user:${SERVER_PASS}@news.example.test`
+                },
+                {
+                    name: 'overlong-dns-label',
+                    displayname: '\u200b',
+                    host: `${'a'.repeat(64)}.example.test`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 10,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'overlong-dns-total',
+                    displayname: 'Overlong Total',
+                    host: `${'a.'.repeat(127)}test`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 11,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'overlong-label-port',
+                    displayname: 'Overlong Label Port',
+                    host: `${'a'.repeat(64)}.example.test:563`,
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 12,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'leading-hyphen-host',
+                    displayname: 'Leading Hyphen',
+                    host: '-news.example.test',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 13,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'trailing-hyphen-host',
+                    displayname: 'Trailing Hyphen',
+                    host: 'news-.example.test',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 14,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                },
+                {
+                    name: 'underscore-host',
+                    displayname: 'Underscore Host',
+                    host: '_news.example.test',
+                    port: 563,
+                    ssl: 1,
+                    enable: 1,
+                    priority: 15,
+                    connections: 4,
+                    optional: 0,
+                    retention: 0,
+                    expire_date: '',
+                    quota: ''
+                }
+            ]
+        });
+        const result = await h.call('get_client_settings', {});
+        const serialized = JSON.stringify(result);
+        expect(serialized).not.toContain(SERVER_PASS);
+        expect(serialized).not.toContain(PASSKEY);
+        expect(serialized).not.toContain('pa/ss');
+        const servers = (result.structuredContent as unknown as { servers: Record<string, unknown>[] }).servers;
+        expect(servers[0]!.host).toBe('news.example.test');
+        expect(servers[0]!.port).toBeNull();
+        expect(servers[0]!.priority).toBeNull();
+        expect(servers[0]!.connections).toBeNull();
+        expect(servers[0]!.retention).toBeNull();
+        // Malformed expire_date and quota values outside ISO date / plain quota return null.
+        expect(servers[0]!.expire_date).toBeNull();
+        expect(servers[0]!.quota).toBeNull();
+        // Scheme+authority host extracts host:port and text output does not double-append `:563`.
+        expect(servers[1]!.host).toBe('news.example.test:563');
+        expect(result.content[0]?.text).not.toContain('news.example.test:563:563');
+        // Years 0001-0099 validate without Date.UTC remapping; newline quota returns null.
+        expect(servers[1]!.expire_date).toBe('0001-01-01');
+        expect(servers[1]!.quota).toBeNull();
+        // Unparseable hosts, invalid calendar dates, negative quotas, and incomplete units return null.
+        expect(servers[2]!.host).toBeNull();
+        expect(servers[2]!.expire_date).toBeNull();
+        expect(servers[2]!.quota).toBeNull();
+        expect(servers[3]!.host).toBeNull();
+        expect(servers[3]!.quota).toBeNull();
+        expect(servers[4]!.host).toBeNull();
+        expect(servers[4]!.quota).toBeNull();
+        // Trailing-dot DNS hostname, ordinary `@` labels, and valid GiB quota stay intact.
+        expect(servers[5]!.host).toBe('news.example.test.');
+        expect(servers[5]!.displayname).toBe('<<untrusted:sabnzbd.server.displayname>>News @ EU<</>>');
+        expect(servers[5]!.quota).toBe('500 GiB');
+        expect(servers[6]!.name).toBe('<<untrusted:sabnzbd.server.name>>Provider@Home<</>>');
+        expect(servers[6]!.displayname).toBe('<<untrusted:sabnzbd.server.displayname>>News@EU<</>>');
+        expect(servers[6]!.host).toBeNull();
+        // `<`-heavy server displayname truncates without splitting `\u003c`; query/backslash hosts return null.
+        expect(servers[7]!.host).toBeNull();
+        expect(String(servers[7]!.displayname)).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        expect(servers[8]!.host).toBe('news.example.test');
+        expect(servers[9]!.host).toBeNull();
+        expect(servers[9]!.expire_date).toBeNull();
+        expect(servers[9]!.quota).toBeNull();
+        // RFC 1035/1123 invalid DNS labels and lengths return null; invisible-only displayname normalizes to null.
+        expect(servers[10]!.host).toBeNull();
+        expect(servers[10]!.displayname).toBeNull();
+        expect(servers[11]!.host).toBeNull();
+        expect(servers[12]!.host).toBeNull();
+        expect(servers[13]!.host).toBeNull();
+        expect(servers[14]!.host).toBeNull();
+        expect(servers[15]!.host).toBeNull();
+    });
+
+    it.each([
+        ['HTTP 400 validation body', () => jsonResponse([{ errorMessage: `password=${SERVER_PASS}` }], 400)],
+        ['HTTP 500 body', () => new Response(`{"password":"${SERVER_PASS}"}`, { status: 500 })],
+        ['malformed JSON body', () => new Response(`{"password":"${SERVER_PASS}"`, { status: 200, headers: { 'content-type': 'application/json' } })],
+        ['status: false refusal body', () => jsonResponse({ status: false, error: `denied for ${SERVER_USER}:${SERVER_PASS}` })]
+    ])('drops upstream error body text and cause on section=servers (%s)', async (_why, serversResponse) => {
+        const h = harness({ serversResponse });
+        const err = await h.call('get_client_settings', {}).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).cause).toBeUndefined();
+        const text = `${String(err)} ${JSON.stringify(err)}`;
+        expect(text).not.toContain(SERVER_PASS);
+        expect(text).not.toContain(SERVER_USER);
     });
 });
 
@@ -494,5 +1251,23 @@ describe('update_client_settings', () => {
     it('never puts the API key in a preview', async () => {
         const preview = await harness().call('update_client_settings', { fail_hopeless_jobs: false });
         expect(JSON.stringify(preview)).not.toContain(API_KEY);
+    });
+
+    it('previews and updates pre_check without touching section=servers', async () => {
+        const h = harness();
+        const preview = await h.call('update_client_settings', { pre_check: true });
+        expect(preview.structuredContent.effects[0]).toBe('pre_check: false becomes true.');
+        expect(h.sent('set_config')).toEqual([]);
+
+        const applied = await h.call('update_client_settings', {
+            pre_check: true,
+            confirm: preview.structuredContent.confirm_token
+        });
+        expect(applied.structuredContent.applied).toBe(true);
+        expect(h.sent('set_config').map(r => [r.searchParams.get('keyword'), r.searchParams.get('value')])).toEqual([
+            ['pre_check', '1']
+        ]);
+        expect(h.sent('get_config').some(r => r.searchParams.get('section') === 'servers')).toBe(false);
+        expect(h.sent('server_stats')).toEqual([]);
     });
 });
