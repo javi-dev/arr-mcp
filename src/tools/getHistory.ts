@@ -29,7 +29,7 @@ type GetHistoryResult = {
     counts: Record<string, number>;
     /** `total` is a ceiling, not a count. */
     totalIsUpperBound?: true;
-    /** Present when optional failure diagnostics had to be omitted for the response budget. */
+    /** Present when the event log is off or empty, or when rows or failure details were omitted or trimmed for the response budget. */
     note?: string;
 };
 
@@ -57,12 +57,15 @@ const SinceSchema = z
  * get_media_details. Both trimmed below `full`.
  */
 /**
- * Page-level emitted UTF-8 byte caps for optional failure diagnostics across
- * both `structuredContent` and `content[0].text` (`historyLine`). Measures the
- * page's actual baseline (titles, metadata, and full MCP response envelope) and
- * allocates only the remaining room inside the 40,000-token (160,000-byte)
- * response budget, accounting for fixed per-row field overhead and the omission
- * `note`.
+ * Page-level emitted UTF-8 byte caps across both `structuredContent` and
+ * `content[0].text` (`historyLine`). Enforces the 40,000-token (160,000-byte)
+ * MCP response ceiling on every page: if baseline rows alone exceed 160,000
+ * bytes (for example long release titles on large pages), trailing rows are
+ * omitted with accurate `returned`, `truncated: true`, and continuation
+ * `offset` in `note` when it fits (and an oversized single row is trimmed so
+ * pagination still advances). Any remaining room is allocated to optional failure
+ * diagnostics (`reason` and `downloadLog`), accounting for fixed per-row field
+ * overhead and the omission `note`.
  */
 const MAX_HISTORY_RESPONSE_HARD_BYTES = 160_000;
 const MAX_HISTORY_RESPONSE_EMITTED_BYTES = 159_000;
@@ -73,24 +76,24 @@ const REASON_ROW_FIXED_OVERHEAD = 14;
 /** Fixed UTF-8 bytes added per row by `,"downloadLog":[]` in JSON + `, download: ` in `historyLine`. */
 const DOWNLOAD_LOG_ROW_FIXED_OVERHEAD = 32;
 
-const FENCED_STAGE_LINE = /^(<<untrusted:[^>]*>>)([\s\S]*)(<<\/>>)$/;
+type HistoryEnvelope = Omit<GetHistoryResult, 'items' | 'note'>;
+
+/** Matches both current (`<</>>`) and pre-#524 stored webhook (`<</untrusted>>`) fence delimiters. */
+const FENCED_STAGE_LINE = /^(<<untrusted:[^>]*>>)([\s\S]*)(<<\/(?:untrusted)?>>)$/;
+const FENCED_TRUNCATED_END = /…\[truncated\]<<\/(?:untrusted)?>>$/;
 
 /** Upper bound on UTF-8 bytes one fenced string contributes to both JSON representations. */
 const emittedFencedLineBytes = (fenced: string): number =>
     2 * Buffer.byteLength(JSON.stringify(fenced), 'utf8') + 4;
 
-/** Surrogate- and fence-escape-safe trim of a fenced string to fit `maxEmittedBytes`. */
-function trimFencedLine(
-    fenced: string,
-    maxEmittedBytes: number
+/** Surrogate-safe binary search for the longest prefix of `body` that fits `maxEmittedBytes`. */
+function fitTruncatedPrefix(
+    body: string,
+    maxEmittedBytes: number,
+    opts: { open?: string; close?: string; stripPartialEscape?: boolean } = {}
 ): { line: string; emittedBytes: number } | null {
-    const fullBytes = emittedFencedLineBytes(fenced);
-    if (fullBytes <= maxEmittedBytes) return { line: fenced, emittedBytes: fullBytes };
-    const match = FENCED_STAGE_LINE.exec(fenced);
-    if (match === null) return null;
-    const open = match[1]!;
-    const body = match[2]!;
-    const close = match[3]!;
+    const open = opts.open ?? '';
+    const close = opts.close ?? '';
     const suffix = '…[truncated]';
     const minLine = `${open}${suffix}${close}`;
     const minBytes = emittedFencedLineBytes(minLine);
@@ -107,8 +110,9 @@ function trimFencedLine(
             const last = body.charCodeAt(cutIdx - 1);
             if (last >= 0xd800 && last <= 0xdbff) cutIdx -= 1;
         }
-        const safeSlice = body.slice(0, cutIdx).replace(/\\(?:u(?:0(?:03?)?)?)?$/, '').trimEnd();
-        const candidate = `${open}${safeSlice}${suffix}${close}`;
+        let slice = body.slice(0, cutIdx);
+        if (opts.stripPartialEscape) slice = slice.replace(/\\(?:u(?:0(?:03?)?)?)?$/, '');
+        const candidate = `${open}${slice.trimEnd()}${suffix}${close}`;
         const bytes = emittedFencedLineBytes(candidate);
         if (bytes <= maxEmittedBytes) {
             best = candidate;
@@ -121,12 +125,46 @@ function trimFencedLine(
     return { line: best, emittedBytes: bestBytes };
 }
 
-/** Ensures a fenced line explicitly ends with `…[truncated]<</>>` within `maxEmittedBytes`. */
+/** Surrogate-safe trim of an unfenced string to fit `maxEmittedBytes`. */
+function trimPlainLine(
+    text: string,
+    maxEmittedBytes: number
+): { line: string; emittedBytes: number } | null {
+    const fullBytes = emittedFencedLineBytes(text);
+    if (fullBytes <= maxEmittedBytes) return { line: text, emittedBytes: fullBytes };
+    return fitTruncatedPrefix(text, maxEmittedBytes);
+}
+
+/** Trims either a fenced or plain string to fit `maxEmittedBytes`. */
+function trimTextLine(
+    text: string,
+    maxEmittedBytes: number
+): { line: string; emittedBytes: number } | null {
+    return FENCED_STAGE_LINE.test(text) ? trimFencedLine(text, maxEmittedBytes) : trimPlainLine(text, maxEmittedBytes);
+}
+
+/** Surrogate- and fence-escape-safe trim of a fenced string to fit `maxEmittedBytes`. */
+function trimFencedLine(
+    fenced: string,
+    maxEmittedBytes: number
+): { line: string; emittedBytes: number } | null {
+    const fullBytes = emittedFencedLineBytes(fenced);
+    if (fullBytes <= maxEmittedBytes) return { line: fenced, emittedBytes: fullBytes };
+    const match = FENCED_STAGE_LINE.exec(fenced);
+    if (match === null) return null;
+    return fitTruncatedPrefix(match[2]!, maxEmittedBytes, {
+        open: match[1]!,
+        close: match[3]!,
+        stripPartialEscape: true
+    });
+}
+
+/** Ensures a fenced line explicitly ends with `…[truncated]<</>>` (or legacy `<</untrusted>>`) within `maxEmittedBytes`. */
 function markFencedLineTruncated(
     fenced: string,
     maxEmittedBytes: number
 ): { line: string; emittedBytes: number } | null {
-    if (fenced.endsWith('…[truncated]<</>>')) {
+    if (FENCED_TRUNCATED_END.test(fenced)) {
         const bytes = emittedFencedLineBytes(fenced);
         return bytes <= maxEmittedBytes ? { line: fenced, emittedBytes: bytes } : trimFencedLine(fenced, maxEmittedBytes);
     }
@@ -135,37 +173,14 @@ function markFencedLineTruncated(
     const open = match[1]!;
     const body = match[2]!;
     const close = match[3]!;
-    const suffix = '…[truncated]';
-    const withMarker = `${open}${body}${suffix}${close}`;
+    const withMarker = `${open}${body}…[truncated]${close}`;
     const withMarkerBytes = emittedFencedLineBytes(withMarker);
     if (withMarkerBytes <= maxEmittedBytes) return { line: withMarker, emittedBytes: withMarkerBytes };
-    const minLine = `${open}${suffix}${close}`;
-    const minBytes = emittedFencedLineBytes(minLine);
-    if (minBytes > maxEmittedBytes) return null;
-
-    let lo = 0;
-    let hi = body.length;
-    let best = minLine;
-    let bestBytes = minBytes;
-    while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        let cutIdx = mid;
-        if (cutIdx > 0) {
-            const last = body.charCodeAt(cutIdx - 1);
-            if (last >= 0xd800 && last <= 0xdbff) cutIdx -= 1;
-        }
-        const safeSlice = body.slice(0, cutIdx).replace(/\\(?:u(?:0(?:03?)?)?)?$/, '').trimEnd();
-        const candidate = `${open}${safeSlice}${suffix}${close}`;
-        const bytes = emittedFencedLineBytes(candidate);
-        if (bytes <= maxEmittedBytes) {
-            best = candidate;
-            bestBytes = bytes;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return { line: best, emittedBytes: bestBytes };
+    return fitTruncatedPrefix(body, maxEmittedBytes, {
+        open,
+        close,
+        stripPartialEscape: true
+    });
 }
 
 const hasDownloadClientFailureReason = (item: HistoryEntry): boolean =>
@@ -177,8 +192,29 @@ const hasDownloadClientFailureReason = (item: HistoryEntry): boolean =>
 const DIAGNOSTICS_OMITTED_NOTE =
     'Some failure details omitted for response size; use a smaller limit.';
 const SHORT_OMITTED_NOTE = 'Details omitted.';
-/** Worst-case UTF-8 bytes `DIAGNOSTICS_OMITTED_NOTE` adds across `structuredContent.note` and `content[0].text`. */
-const NOTE_EMITTED_OVERHEAD = 2 * Buffer.byteLength(JSON.stringify(DIAGNOSTICS_OMITTED_NOTE), 'utf8') + 16;
+const SINGLE_ROW_TRIMMED_NOTE = 'Row details trimmed for response size.';
+
+const rowsOmittedNote = (nextOffset: number): string =>
+    `Some rows omitted for response size; continue with offset ${nextOffset}.`;
+const diagnosticsAndRowsOmittedNote = (nextOffset: number): string =>
+    `Some failure details and remaining rows omitted for response size; use a smaller limit for details or continue with offset ${nextOffset}.`;
+const shortDiagnosticsAndRowsOmittedNote = (nextOffset: number): string =>
+    `Details and rows omitted; smaller limit or offset ${nextOffset}.`;
+const singleRowAndRowsOmittedNote = (nextOffset: number): string =>
+    `Row details trimmed and remaining rows omitted for response size; continue with offset ${nextOffset}.`;
+const shortRowsOmittedNote = (nextOffset: number): string =>
+    `Rows omitted; offset ${nextOffset} continues.`;
+const skippedOversizedRowNote = (offset: number, hasMore: boolean): string =>
+    hasMore
+        ? `Row at offset ${offset} exceeds the response size budget and was skipped; continue with offset ${offset + 1}.`
+        : `Row at offset ${offset} exceeds the response size budget and was omitted.`;
+
+const joinNote = (base: string | undefined, extra: string | undefined): string | undefined =>
+    base === undefined ? extra : extra === undefined ? base : `${base} ${extra}`;
+
+/** Worst-case UTF-8 bytes one `note` string adds across `structuredContent.note` and `content[0].text`. */
+const noteEmittedOverhead = (note: string): number =>
+    2 * Buffer.byteLength(JSON.stringify(note), 'utf8') + 16;
 
 function formatHistorySummary(result: {
     returned: number;
@@ -192,6 +228,149 @@ function formatHistorySummary(result: {
         unreachableTail(result.degraded) +
         (result.note === undefined ? '' : ` ${result.note}`)
     );
+}
+
+function formatEventLogSummary(result: {
+    returned: number;
+    total: number;
+    degraded: string[];
+    note?: string;
+}): string {
+    return (
+        `${result.returned} of ${result.total} stored event${result.total === 1 ? '' : 's'}` +
+        (result.degraded.length > 0 ? '; the event log could not be read.' : '.') +
+        (result.note === undefined ? '' : ` ${result.note}`)
+    );
+}
+
+const webhookHistoryLine = (item: HistoryEntry): string => historyLine(item, { includeHistoryId: false });
+
+function envelopeForCount(envelope: HistoryEnvelope, count: number): HistoryEnvelope {
+    return {
+        ...envelope,
+        returned: count,
+        truncated: envelope.truncated || count < envelope.returned
+    };
+}
+
+function measureHistoryResponseBytes(
+    items: readonly HistoryEntry[],
+    envelope: HistoryEnvelope,
+    formatSummary: (result: HistoryEnvelope & { note?: string }) => string,
+    formatLine: (item: HistoryEntry) => string,
+    note?: string
+): number {
+    const structured: GetHistoryResult = {
+        ...envelope,
+        items: items as HistoryEntry[],
+        ...(note === undefined ? {} : { note })
+    };
+    const summary = formatSummary(structured);
+    return Buffer.byteLength(
+        JSON.stringify({
+            content: [{ type: 'text', text: listText(summary, items, formatLine) }],
+            structuredContent: structured
+        }),
+        'utf8'
+    );
+}
+
+/**
+ * Ensures even an empty-item response stays within the 160,000-byte ceiling
+ * when page metadata (`counts` or `degraded`) alone is oversized.
+ */
+function fitEmptyEnvelope(
+    envelope: HistoryEnvelope,
+    formatSummary: (result: HistoryEnvelope & { note?: string }) => string,
+    formatLine: (item: HistoryEntry) => string,
+    note: string | undefined
+): { envelope: HistoryEnvelope; note?: string } {
+    if (measureHistoryResponseBytes([], envelope, formatSummary, formatLine, note) <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
+        return { envelope, ...(note === undefined ? {} : { note }) };
+    }
+    const withoutCounts: HistoryEnvelope = { ...envelope, counts: {} };
+    if (measureHistoryResponseBytes([], withoutCounts, formatSummary, formatLine, note) <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
+        return { envelope: withoutCounts, ...(note === undefined ? {} : { note }) };
+    }
+    const bounded: HistoryEnvelope = { ...withoutCounts, degraded: [] };
+    if (measureHistoryResponseBytes([], bounded, formatSummary, formatLine, note) <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
+        return { envelope: bounded, ...(note === undefined ? {} : { note }) };
+    }
+    return { envelope: bounded };
+}
+
+/**
+ * Fallback when even a single history row exceeds the 160,000-byte ceiling on
+ * its own: trims `title` first (preserving a short download-client failure
+ * `reason` when it fits), then falls back to `minimal` projection (keeping
+ * `rawEvent` on `unknown` events when it fits) with a budget-fitted `title` so
+ * pagination still advances by one row. Returns `null` if even required row
+ * fields (such as an oversized `id`) cannot fit within 160,000 bytes without
+ * corrupting identifiers.
+ */
+function fitSingleOversizedRow(
+    row: HistoryEntry,
+    originalRow: HistoryEntry,
+    preserveReason: boolean,
+    envelope: HistoryEnvelope,
+    formatSummary: (result: HistoryEnvelope & { note?: string }) => string,
+    formatLine: (item: HistoryEntry) => string,
+    note: string | undefined,
+    allowEmptyTitle: boolean
+): HistoryEntry | null {
+    const singleEnvelope = envelopeForCount(envelope, 1);
+    const fitTitleOn = (candidate: HistoryEntry): HistoryEntry | null => {
+        const withoutTitle: HistoryEntry = { ...candidate, title: '' };
+        const baseSize = measureHistoryResponseBytes([withoutTitle], singleEnvelope, formatSummary, formatLine, note);
+        const remaining = MAX_HISTORY_RESPONSE_HARD_BYTES - baseSize;
+        if (candidate.title === '') return remaining >= 0 ? candidate : null;
+        if (remaining <= 0) return null;
+        // `+ 2` reclaims the `""` already counted in `baseSize` (2 bytes in JSON, 0 in text).
+        const fitted = trimTextLine(candidate.title, remaining + 2);
+        // If non-title metadata left too little room even for a minimal truncated title,
+        // return `null` so the caller can fall back to `minimal` projection and keep the title.
+        if (fitted === null) return null;
+        const result = { ...candidate, title: fitted.line };
+        return measureHistoryResponseBytes([result], singleEnvelope, formatSummary, formatLine, note) <=
+            MAX_HISTORY_RESPONSE_HARD_BYTES
+            ? result
+            : null;
+    };
+
+    if (preserveReason && hasDownloadClientFailureReason(originalRow)) {
+        const withReason = fitTitleOn({ ...row, reason: originalRow.reason! });
+        if (withReason !== null) return withReason;
+    }
+
+    const trimmedTitle = fitTitleOn(row);
+    if (trimmedTitle !== null) return trimmedTitle;
+
+    const minimal = project(row, 'minimal');
+    if (row.event === 'unknown' && row.rawEvent !== undefined) {
+        const minimalWithRaw = fitTitleOn({ ...minimal, rawEvent: row.rawEvent });
+        if (minimalWithRaw !== null) return minimalWithRaw;
+    }
+
+    const trimmedMinimal = fitTitleOn(minimal);
+    if (trimmedMinimal !== null) return trimmedMinimal;
+
+    const minimalNoMedia: HistoryEntry = {
+        service: minimal.service,
+        id: minimal.id,
+        at: minimal.at,
+        event: minimal.event,
+        title: minimal.title
+    };
+    const trimmedNoMedia = fitTitleOn(minimalNoMedia);
+    if (trimmedNoMedia !== null) return trimmedNoMedia;
+
+    if (!allowEmptyTitle) return null;
+
+    const emptyTitle: HistoryEntry = { ...minimalNoMedia, title: '' };
+    return measureHistoryResponseBytes([emptyTitle], singleEnvelope, formatSummary, formatLine, note) <=
+        MAX_HISTORY_RESPONSE_HARD_BYTES
+        ? emptyTitle
+        : null;
 }
 
 /** Appends `…[truncated]` inside a fence without cutting its body, if it fits within `maxEmittedBytes`. */
@@ -307,7 +486,7 @@ function fitLogLines(
             break;
         }
     }
-    if (omitted && kept.length > 0 && !kept[kept.length - 1]!.endsWith('…[truncated]<</>>')) {
+    if (omitted && kept.length > 0 && !FENCED_TRUNCATED_END.test(kept[kept.length - 1]!)) {
         while (kept.length > 0) {
             const lastIdx = kept.length - 1;
             const lastAllowed = keptBytes[lastIdx]! + remaining;
@@ -338,47 +517,238 @@ function fitLogLines(
     return { kept, usedBytes, unmarkedOmission };
 }
 
-function budgetPageFailureDiagnostics(
+function budgetHistoryPage(
     items: HistoryEntry[],
     detail: DetailLevel,
-    envelope: {
-        total: number;
-        returned: number;
-        offset: number;
-        truncated: boolean;
-        degraded: string[];
-        counts: Record<string, number>;
-        totalIsUpperBound?: true;
-    },
-    serversStartByIndex: readonly (number | undefined)[] = []
-): { items: HistoryEntry[]; note?: string } {
-    let remainingReasonRows = items.reduce((n, item) => n + (hasDownloadClientFailureReason(item) ? 1 : 0), 0);
-    let remainingLogRows =
-        detail === 'full'
-            ? items.reduce((n, item) => n + (item.downloadLog !== undefined && item.downloadLog.length > 0 ? 1 : 0), 0)
-            : 0;
-    if (remainingReasonRows === 0 && remainingLogRows === 0) return { items };
+    envelope: HistoryEnvelope,
+    opts: {
+        serversStartByIndex?: readonly (number | undefined)[];
+        formatSummary: (result: HistoryEnvelope & { note?: string }) => string;
+        formatLine: (item: HistoryEntry) => string;
+        existingNote?: string;
+        budgetFailureDiagnostics: boolean;
+    }
+): {
+    items: HistoryEntry[];
+    returned: number;
+    offset: number;
+    truncated: boolean;
+    degraded: string[];
+    counts: Record<string, number>;
+    note?: string;
+} {
+    const {
+        serversStartByIndex = [],
+        formatSummary,
+        formatLine,
+        existingNote,
+        budgetFailureDiagnostics
+    } = opts;
+
+    if (items.length === 0) {
+        const fitted = fitEmptyEnvelope(envelope, formatSummary, formatLine, existingNote);
+        return {
+            items,
+            returned: fitted.envelope.returned,
+            offset: fitted.envelope.offset,
+            truncated: fitted.envelope.truncated,
+            degraded: fitted.envelope.degraded,
+            counts: fitted.envelope.counts,
+            ...(fitted.note === undefined ? {} : { note: fitted.note })
+        };
+    }
+
+    const hasBudgetedDownloadLog = (item: HistoryEntry): boolean =>
+        budgetFailureDiagnostics && detail === 'full' && item.downloadLog !== undefined && item.downloadLog.length > 0;
 
     // Measure the exact serialized baseline of the full MCP tool response without
-    // optional diagnostics (including counts, degraded, summary, and JSON framing).
-    const baseItems = items.map(item => {
-        const { downloadLog: _log, ...withoutLog } = item;
-        if (hasDownloadClientFailureReason(withoutLog)) {
-            const { reason: _reason, ...withoutReason } = withoutLog;
-            return withoutReason;
+    // optional download-client diagnostics (including counts, degraded, summary,
+    // and JSON framing).
+    const baseItems = budgetFailureDiagnostics
+        ? items.map(item => {
+              let base = item;
+              if (hasBudgetedDownloadLog(base)) {
+                  const { downloadLog: _log, ...withoutLog } = base;
+                  base = withoutLog;
+              }
+              if (hasDownloadClientFailureReason(base)) {
+                  const { reason: _reason, ...withoutReason } = base;
+                  base = withoutReason;
+              }
+              return base;
+          })
+        : items;
+
+    const fullBaselineBytes = measureHistoryResponseBytes(baseItems, envelope, formatSummary, formatLine, existingNote);
+
+    const pickFittingNote = (
+        finalItems: readonly HistoryEntry[],
+        finalEnvelope: HistoryEnvelope,
+        candidates: readonly (string | undefined)[]
+    ): string | undefined => {
+        const seen = new Set<string>();
+        for (const candidate of candidates) {
+            if (candidate === undefined || seen.has(candidate)) continue;
+            seen.add(candidate);
+            if (
+                measureHistoryResponseBytes(finalItems, finalEnvelope, formatSummary, formatLine, candidate) <=
+                MAX_HISTORY_RESPONSE_HARD_BYTES
+            ) {
+                return candidate;
+            }
         }
-        return withoutLog;
-    });
-    const baseStructured = { ...envelope, items: baseItems };
-    const baseSummary = formatHistorySummary(envelope);
-    const basePayload = {
-        content: [{ type: 'text', text: listText(baseSummary, baseItems, historyLine) }],
-        structuredContent: baseStructured
+        return undefined;
     };
-    const baselineBytes = Buffer.byteLength(JSON.stringify(basePayload), 'utf8');
+
+    let workingItems = items;
+    let workingBaseItems = baseItems;
+    let workingServersStart = serversStartByIndex;
+    let workingEnvelope = envelope;
+    let rowsOmitted = false;
+
+    if (fullBaselineBytes > MAX_HISTORY_RESPONSE_HARD_BYTES) {
+        // Search on the diagnostic-free baseline with `existingNote` (without charging for
+        // the omission note) so `returned` stays strictly monotonic in `limit`, then attach
+        // the most informative omission note that fits within 160,000 bytes.
+        let lo = 1;
+        let hi = baseItems.length - 1;
+        let best = 0;
+        while (lo <= hi) {
+            const mid = (lo + hi) >>> 1;
+            const candidateEnvelope = envelopeForCount(envelope, mid);
+            const bytes = measureHistoryResponseBytes(
+                baseItems.slice(0, mid),
+                candidateEnvelope,
+                formatSummary,
+                formatLine,
+                existingNote
+            );
+            if (bytes <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        if (best === 0) {
+            rowsOmitted = items.length > 1;
+            const singleEnvelope = envelopeForCount(envelope, 1);
+            const nextOffset = envelope.offset + 1;
+            const rawCandidates = rowsOmitted
+                ? [
+                      joinNote(existingNote, singleRowAndRowsOmittedNote(nextOffset)),
+                      joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
+                      existingNote,
+                      undefined
+                  ]
+                : [
+                      joinNote(existingNote, SINGLE_ROW_TRIMMED_NOTE),
+                      joinNote(existingNote, SHORT_OMITTED_NOTE),
+                      existingNote,
+                      undefined
+                  ];
+            const uniqueNotes: Array<string | undefined> = [];
+            const seenNotes = new Set<string | undefined>();
+            for (const candidateNote of rawCandidates) {
+                if (seenNotes.has(candidateNote)) continue;
+                seenNotes.add(candidateNote);
+                uniqueNotes.push(candidateNote);
+            }
+            // Prefer keeping a non-empty trimmed title with a shorter note over erasing
+            // the title to fit a longer note.
+            for (const allowEmptyTitle of [false, true]) {
+                for (const candidateNote of uniqueNotes) {
+                    const fittedRow = fitSingleOversizedRow(
+                        baseItems[0]!,
+                        items[0]!,
+                        budgetFailureDiagnostics,
+                        envelope,
+                        formatSummary,
+                        formatLine,
+                        candidateNote,
+                        allowEmptyTitle
+                    );
+                    if (fittedRow !== null) {
+                        return {
+                            items: [fittedRow],
+                            returned: singleEnvelope.returned,
+                            offset: singleEnvelope.offset,
+                            truncated: singleEnvelope.truncated,
+                            degraded: singleEnvelope.degraded,
+                            counts: singleEnvelope.counts,
+                            ...(candidateNote === undefined ? {} : { note: candidateNote })
+                        };
+                    }
+                }
+            }
+            // Even required row fields (for example an oversized `id`) cannot fit in 160 KB
+            // without corrupting identifiers: skip the row and advance `offset` so structured
+            // `offset + returned` pagination moves past it without stalling.
+            const skippedEnvelope: HistoryEnvelope = {
+                ...envelopeForCount(envelope, 0),
+                offset: envelope.offset + 1
+            };
+            const hasMore = rowsOmitted || envelope.offset + 1 < envelope.total;
+            const skipExtra = skippedOversizedRowNote(envelope.offset, hasMore);
+            const fittedEmpty = fitEmptyEnvelope(
+                skippedEnvelope,
+                formatSummary,
+                formatLine,
+                joinNote(existingNote, skipExtra)
+            );
+            return {
+                items: [],
+                returned: fittedEmpty.envelope.returned,
+                offset: fittedEmpty.envelope.offset,
+                truncated: fittedEmpty.envelope.truncated,
+                degraded: fittedEmpty.envelope.degraded,
+                counts: fittedEmpty.envelope.counts,
+                ...(fittedEmpty.note === undefined ? {} : { note: fittedEmpty.note })
+            };
+        }
+
+        rowsOmitted = true;
+        workingItems = items.slice(0, best);
+        workingBaseItems = baseItems.slice(0, best);
+        workingServersStart = serversStartByIndex.slice(0, best);
+        workingEnvelope = envelopeForCount(envelope, best);
+    }
+
+    const nextOffset = workingEnvelope.offset + workingEnvelope.returned;
+    let remainingReasonRows = budgetFailureDiagnostics
+        ? workingItems.reduce((n, item) => n + (hasDownloadClientFailureReason(item) ? 1 : 0), 0)
+        : 0;
+    let remainingLogRows = workingItems.reduce((n, item) => n + (hasBudgetedDownloadLog(item) ? 1 : 0), 0);
+
+    if (remainingReasonRows === 0 && remainingLogRows === 0) {
+        const note = rowsOmitted
+            ? pickFittingNote(workingItems, workingEnvelope, [
+                  joinNote(existingNote, rowsOmittedNote(nextOffset)),
+                  joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
+                  existingNote
+              ])
+            : existingNote;
+        return {
+            items: workingItems,
+            returned: workingEnvelope.returned,
+            offset: workingEnvelope.offset,
+            truncated: workingEnvelope.truncated,
+            degraded: workingEnvelope.degraded,
+            counts: workingEnvelope.counts,
+            ...(note === undefined ? {} : { note })
+        };
+    }
+
+    const baselineBytes = rowsOmitted
+        ? measureHistoryResponseBytes(workingBaseItems, workingEnvelope, formatSummary, formatLine, existingNote)
+        : fullBaselineBytes;
+    const noteBudgetString = rowsOmitted
+        ? diagnosticsAndRowsOmittedNote(nextOffset)
+        : DIAGNOSTICS_OMITTED_NOTE;
     const availableDiagnosticBytes = Math.max(
         0,
-        MAX_HISTORY_RESPONSE_EMITTED_BYTES - baselineBytes - NOTE_EMITTED_OVERHEAD
+        MAX_HISTORY_RESPONSE_EMITTED_BYTES - baselineBytes - noteEmittedOverhead(noteBudgetString)
     );
 
     let remainingReasonBytes =
@@ -392,7 +762,7 @@ function budgetPageFailureDiagnostics(
     // unused bytes forward to `downloadLog`.
     let totalReasonUsed = 0;
     let omittedAnyDiagnostic = false;
-    const afterReasons = items.map(item => {
+    const afterReasons = workingItems.map(item => {
         if (!hasDownloadClientFailureReason(item) || remainingReasonRows <= 0) return item;
         const reasonBudget = Math.floor(remainingReasonBytes / remainingReasonRows);
         remainingReasonRows -= 1;
@@ -410,34 +780,40 @@ function budgetPageFailureDiagnostics(
     });
 
     const pickOmissionNote = (finalItems: HistoryEntry[]): string | undefined => {
-        if (!omittedAnyDiagnostic) return undefined;
-        // If baseline already exceeded the 40,000-token ceiling on its own (pre-existing long titles),
-        // always attach the helpful omission note. Otherwise, only emit a notice that keeps the final
-        // serialized response strictly within 160,000 bytes.
-        if (baselineBytes > MAX_HISTORY_RESPONSE_HARD_BYTES) return DIAGNOSTICS_OMITTED_NOTE;
-        const sizeWithNote = (candidate: string): number => {
-            const structured = { ...envelope, items: finalItems, note: candidate };
-            const summary = formatHistorySummary({ ...envelope, note: candidate });
-            return Buffer.byteLength(
-                JSON.stringify({
-                    content: [{ type: 'text', text: listText(summary, finalItems, historyLine) }],
-                    structuredContent: structured
-                }),
-                'utf8'
-            );
-        };
-        if (sizeWithNote(DIAGNOSTICS_OMITTED_NOTE) <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
-            return DIAGNOSTICS_OMITTED_NOTE;
+        if (!rowsOmitted && !omittedAnyDiagnostic) return existingNote;
+        if (rowsOmitted && omittedAnyDiagnostic) {
+            return pickFittingNote(finalItems, workingEnvelope, [
+                joinNote(existingNote, diagnosticsAndRowsOmittedNote(nextOffset)),
+                joinNote(existingNote, shortDiagnosticsAndRowsOmittedNote(nextOffset)),
+                joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
+                existingNote
+            ]);
         }
-        if (sizeWithNote(SHORT_OMITTED_NOTE) <= MAX_HISTORY_RESPONSE_HARD_BYTES) {
-            return SHORT_OMITTED_NOTE;
+        if (rowsOmitted) {
+            return pickFittingNote(finalItems, workingEnvelope, [
+                joinNote(existingNote, rowsOmittedNote(nextOffset)),
+                joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
+                existingNote
+            ]);
         }
-        return undefined;
+        return pickFittingNote(finalItems, workingEnvelope, [
+            joinNote(existingNote, DIAGNOSTICS_OMITTED_NOTE),
+            joinNote(existingNote, SHORT_OMITTED_NOTE),
+            existingNote
+        ]);
     };
 
     if (remainingLogRows === 0) {
         const note = pickOmissionNote(afterReasons);
-        return { items: afterReasons, ...(note === undefined ? {} : { note }) };
+        return {
+            items: afterReasons,
+            returned: workingEnvelope.returned,
+            offset: workingEnvelope.offset,
+            truncated: workingEnvelope.truncated,
+            degraded: workingEnvelope.degraded,
+            counts: workingEnvelope.counts,
+            ...(note === undefined ? {} : { note })
+        };
     }
 
     // Pass 2: budget `downloadLog` across remaining room (including per-row field/label
@@ -452,7 +828,7 @@ function budgetPageFailureDiagnostics(
         const rowBudget = Math.floor(remainingLogBytes / remainingLogRows);
         remainingLogRows -= 1;
         const rowRemaining = rowBudget - DOWNLOAD_LOG_ROW_FIXED_OVERHEAD;
-        const serversStart = serversStartByIndex[itemIdx];
+        const serversStart = workingServersStart[itemIdx];
 
         let kept: string[];
         let rowUsed: number;
@@ -509,7 +885,15 @@ function budgetPageFailureDiagnostics(
         return { ...item, downloadLog: kept };
     });
     const note = pickOmissionNote(budgetedItems);
-    return { items: budgetedItems, ...(note === undefined ? {} : { note }) };
+    return {
+        items: budgetedItems,
+        returned: workingEnvelope.returned,
+        offset: workingEnvelope.offset,
+        truncated: workingEnvelope.truncated,
+        degraded: workingEnvelope.degraded,
+        counts: workingEnvelope.counts,
+        ...(note === undefined ? {} : { note })
+    };
 }
 
 const project = (h: HistoryEntry, detail: DetailLevel): HistoryEntry => {
@@ -668,12 +1052,20 @@ export async function buildGetHistory(
         counts,
         ...(atMost ? { totalIsUpperBound: true as const } : {})
     };
-    const budgeted = budgetPageFailureDiagnostics(projected, opts.detail, envelope, serversStartByIndex);
+    const budgeted = budgetHistoryPage(projected, opts.detail, envelope, {
+        serversStartByIndex,
+        formatSummary: formatHistorySummary,
+        formatLine: historyLine,
+        budgetFailureDiagnostics: true
+    });
     return {
         ...shaped,
         items: budgeted.items,
-        degraded,
-        counts,
+        returned: budgeted.returned,
+        offset: budgeted.offset,
+        truncated: budgeted.truncated,
+        degraded: budgeted.degraded,
+        counts: budgeted.counts,
         ...(atMost ? { totalIsUpperBound: true as const } : {}),
         ...(budgeted.note === undefined ? {} : { note: budgeted.note })
     };
@@ -761,13 +1153,34 @@ export function readEventLog(
         : anything === 0
           ? 'The library event log is on, but nothing has arrived. Each Radarr, Sonarr and Lidarr instance needs a webhook connection, and the Settings page has the details.'
           : undefined;
+    const projected = shaped.items.map(i => ({
+        ...project(i, opts.detail),
+        // `rawEvent` stays on an unknown event, because it is the only thing saying what it was.
+        ...(i.event === 'unknown' && i.rawEvent !== undefined ? { rawEvent: i.rawEvent } : {})
+    }));
+    const envelope: HistoryEnvelope = {
+        total: shaped.total,
+        returned: shaped.returned,
+        offset: shaped.offset,
+        truncated: shaped.truncated,
+        degraded: [],
+        counts
+    };
+    const budgeted = budgetHistoryPage(projected, opts.detail, envelope, {
+        formatSummary: formatEventLogSummary,
+        formatLine: webhookHistoryLine,
+        ...(note === undefined ? {} : { existingNote: note }),
+        budgetFailureDiagnostics: false
+    });
     return {
         ...shaped,
-        // `rawEvent` stays on an unknown event, because it is the only thing saying what it was.
-        items: shaped.items.map(i => ({ ...project(i, opts.detail), ...(i.event === 'unknown' && i.rawEvent !== undefined ? { rawEvent: i.rawEvent } : {}) })),
-        degraded: [],
-        counts,
-        ...(note === undefined ? {} : { note })
+        items: budgeted.items,
+        returned: budgeted.returned,
+        offset: budgeted.offset,
+        truncated: budgeted.truncated,
+        degraded: budgeted.degraded,
+        counts: budgeted.counts,
+        ...(budgeted.note === undefined ? {} : { note: budgeted.note })
     };
 }
 
@@ -791,7 +1204,7 @@ const GetHistoryOutput = PagedOutputSchema.extend({
         .string()
         .optional()
         .describe(
-            'Why a `source: "webhooks"` answer may be empty (the log is off, or nothing has arrived), or why failure details were omitted on a large `source: "services"` page to stay within the response size budget.'
+            'Why a `source: "webhooks"` answer may be empty (the log is off, or nothing has arrived), or why rows or failure details were omitted or trimmed on a large page to stay within the response size budget.'
         )
 });
 
@@ -819,12 +1232,9 @@ export function registerGetHistory(server: McpServer, adapters: readonly Service
             };
             if (source === 'webhooks') {
                 const stored = readEventLog(adapters, eventLog, opts);
-                const said =
-                    `${stored.returned} of ${stored.total} stored event${stored.total === 1 ? '' : 's'}` +
-                    (stored.degraded.length > 0 ? '; the event log could not be read.' : '.') +
-                    (stored.note === undefined ? '' : ` ${stored.note}`);
+                const said = formatEventLogSummary(stored);
                 return {
-                    content: [{ type: 'text', text: listText(said, stored.items, item => historyLine(item, { includeHistoryId: false })) }],
+                    content: [{ type: 'text', text: listText(said, stored.items, webhookHistoryLine) }],
                     structuredContent: stored
                 };
             }
