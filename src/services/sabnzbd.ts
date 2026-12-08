@@ -1290,15 +1290,7 @@ export class SabnzbdAdapter
                 if (opts.since !== undefined && instantOf(at) < instantOf(opts.since)) return [];
 
                 const status = (s.status ?? '').toLowerCase();
-                const reason =
-                    typeof s.fail_message === 'string' && s.fail_message !== ''
-                        ? fenceLineWithinBytes(
-                              scrubUrls(stripDangerous(s.fail_message)),
-                              this.id,
-                              'fail_message',
-                              Number.POSITIVE_INFINITY
-                          )?.fenced
-                        : undefined;
+                const reason = this.#failReason(s.fail_message);
                 const extractedLog = status === 'failed' ? extractDownloadLog(s.stage_log, this.id) : undefined;
                 return [
                     {
@@ -1406,6 +1398,16 @@ export class SabnzbdAdapter
     }
 
     /**
+     * Strips dangerous code points and scrubs URLs from SABnzbd's `fail_message`
+     * before escape-safe fencing, so fetch errors with indexer credentials or
+     * query secrets never surface unscrubbed in history or retry previews.
+     */
+    #failReason(raw: unknown): string | undefined {
+        if (typeof raw !== 'string' || raw === '') return undefined;
+        return fenceLineWithinBytes(scrubUrls(stripDangerous(raw)), this.id, 'fail_message', Number.POSITIVE_INFINITY)?.fenced;
+    }
+
+    /**
      * A read whose body may be a refusal: SABnzbd can answer 200 with
      * `{"status": false, "error": ...}`, which otherwise reads as an empty
      * queue, no disks or no history.
@@ -1484,12 +1486,13 @@ export class SabnzbdAdapter
                 remedy: `SABnzbd shows it as ${this.#fence(filed.status ?? 'unknown', 'status')}. Take a failed id from get_history.`
             });
         }
+        const reason = this.#failReason(filed.fail_message);
         return {
             id,
             title: this.#fence(filed.name ?? '', 'name'),
             where: 'history',
             status: this.#fence(filed.status, 'status'),
-            ...(filed.fail_message ? { reason: this.#fence(filed.fail_message, 'fail_message') } : {}),
+            ...(reason === undefined ? {} : { reason }),
             downloadId: id,
             method: 'retry'
         };
