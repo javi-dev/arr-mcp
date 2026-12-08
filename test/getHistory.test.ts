@@ -1781,17 +1781,20 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         const hugeIdS = hugeIdRes.structuredContent as {
             items: unknown[];
             returned: number;
+            offset: number;
             truncated: boolean;
             note?: string;
         };
         expect(hugeIdS.items).toEqual([]);
         expect(hugeIdS.returned).toBe(0);
+        expect(hugeIdS.offset).toBe(1);
         expect(hugeIdS.truncated).toBe(true);
         expect(hugeIdS.note).toContain('offset 1');
 
-        // Near-ceiling SABnzbd id + long title: `limit: 2` tries shorter notes before skipping, so
-        // both `limit: 1` and `limit: 2` keep the trimmed row with its id intact instead of skipping it.
-        const nearCeilingId = 'n'.repeat(159_550);
+        // Near-ceiling SABnzbd id + long title: `limit: 2` prefers a non-empty trimmed title with
+        // the shorter continuation note over blanking `title` to fit the longer note, and keeps
+        // both `limit: 1` and `limit: 2` returning the row with its id intact.
+        const nearCeilingId = 'n'.repeat(159_450);
         const nearCeilingIdAdapter = makeStubAdapter(
             [
                 {
@@ -1815,14 +1818,16 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         const nearLimit2 = await callRegistered([nearCeilingIdAdapter], { detail: 'full', limit: 2, offset: 0 });
         expectWithinBudget(nearLimit1, 40_000);
         expectWithinBudget(nearLimit2, 40_000);
-        const nearS1 = nearLimit1.structuredContent as { items: Array<{ id: string }>; returned: number; truncated: boolean };
-        const nearS2 = nearLimit2.structuredContent as { items: Array<{ id: string }>; returned: number; truncated: boolean; note?: string };
+        const nearS1 = nearLimit1.structuredContent as { items: Array<{ id: string; title: string }>; returned: number; truncated: boolean };
+        const nearS2 = nearLimit2.structuredContent as { items: Array<{ id: string; title: string }>; returned: number; truncated: boolean; note?: string };
         expect(nearS1.returned).toBe(1);
         expect(nearS1.items[0]?.id).toBe(nearCeilingId);
+        expect(nearS1.items[0]?.title).toMatch(/^<<untrusted:sabnzbd\.title>>.+…\[truncated\]<<\/>>$/);
         expect(nearS2.returned).toBe(1);
         expect(nearS2.truncated).toBe(true);
         expect(nearS2.items[0]?.id).toBe(nearCeilingId);
-        expect(nearS2.note).toContain('offset 1');
+        expect(nearS2.items[0]?.title).toMatch(/^<<untrusted:sabnzbd\.title>>.+…\[truncated\]<<\/>>$/);
+        expect(nearS2.note).toBe('Rows omitted; offset 1 continues.');
 
         const hugeInstanceEmpty = makeStubAdapter([], `radarr/${'x'.repeat(160_000)}`);
         const emptyRes = await callRegistered([hugeInstanceEmpty], { detail: 'full', limit: 50, offset: 0 });

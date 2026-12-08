@@ -315,15 +315,16 @@ function fitSingleOversizedRow(
     envelope: HistoryEnvelope,
     formatSummary: (result: HistoryEnvelope & { note?: string }) => string,
     formatLine: (item: HistoryEntry) => string,
-    note: string | undefined
+    note: string | undefined,
+    allowEmptyTitle: boolean
 ): HistoryEntry | null {
     const singleEnvelope = envelopeForCount(envelope, 1);
     const fitTitleOn = (candidate: HistoryEntry): HistoryEntry | null => {
         const withoutTitle: HistoryEntry = { ...candidate, title: '' };
         const baseSize = measureHistoryResponseBytes([withoutTitle], singleEnvelope, formatSummary, formatLine, note);
         const remaining = MAX_HISTORY_RESPONSE_HARD_BYTES - baseSize;
+        if (candidate.title === '') return remaining >= 0 ? candidate : null;
         if (remaining <= 0) return null;
-        if (candidate.title === '') return candidate;
         // `+ 2` reclaims the `""` already counted in `baseSize` (2 bytes in JSON, 0 in text).
         const fitted = trimTextLine(candidate.title, remaining + 2);
         // If non-title metadata left too little room even for a minimal truncated title,
@@ -362,6 +363,8 @@ function fitSingleOversizedRow(
     };
     const trimmedNoMedia = fitTitleOn(minimalNoMedia);
     if (trimmedNoMedia !== null) return trimmedNoMedia;
+
+    if (!allowEmptyTitle) return null;
 
     const emptyTitle: HistoryEntry = { ...minimalNoMedia, title: '' };
     return measureHistoryResponseBytes([emptyTitle], singleEnvelope, formatSummary, formatLine, note) <=
@@ -528,6 +531,7 @@ function budgetHistoryPage(
 ): {
     items: HistoryEntry[];
     returned: number;
+    offset: number;
     truncated: boolean;
     degraded: string[];
     counts: Record<string, number>;
@@ -546,6 +550,7 @@ function budgetHistoryPage(
         return {
             items,
             returned: fitted.envelope.returned,
+            offset: fitted.envelope.offset,
             truncated: fitted.envelope.truncated,
             degraded: fitted.envelope.degraded,
             counts: fitted.envelope.counts,
@@ -643,33 +648,47 @@ function budgetHistoryPage(
                       existingNote,
                       undefined
                   ];
+            const uniqueNotes: Array<string | undefined> = [];
             const seenNotes = new Set<string | undefined>();
             for (const candidateNote of rawCandidates) {
                 if (seenNotes.has(candidateNote)) continue;
                 seenNotes.add(candidateNote);
-                const fittedRow = fitSingleOversizedRow(
-                    baseItems[0]!,
-                    items[0]!,
-                    budgetFailureDiagnostics,
-                    envelope,
-                    formatSummary,
-                    formatLine,
-                    candidateNote
-                );
-                if (fittedRow !== null) {
-                    return {
-                        items: [fittedRow],
-                        returned: singleEnvelope.returned,
-                        truncated: singleEnvelope.truncated,
-                        degraded: singleEnvelope.degraded,
-                        counts: singleEnvelope.counts,
-                        ...(candidateNote === undefined ? {} : { note: candidateNote })
-                    };
+                uniqueNotes.push(candidateNote);
+            }
+            // Prefer keeping a non-empty trimmed title with a shorter note over erasing
+            // the title to fit a longer note.
+            for (const allowEmptyTitle of [false, true]) {
+                for (const candidateNote of uniqueNotes) {
+                    const fittedRow = fitSingleOversizedRow(
+                        baseItems[0]!,
+                        items[0]!,
+                        budgetFailureDiagnostics,
+                        envelope,
+                        formatSummary,
+                        formatLine,
+                        candidateNote,
+                        allowEmptyTitle
+                    );
+                    if (fittedRow !== null) {
+                        return {
+                            items: [fittedRow],
+                            returned: singleEnvelope.returned,
+                            offset: singleEnvelope.offset,
+                            truncated: singleEnvelope.truncated,
+                            degraded: singleEnvelope.degraded,
+                            counts: singleEnvelope.counts,
+                            ...(candidateNote === undefined ? {} : { note: candidateNote })
+                        };
+                    }
                 }
             }
             // Even required row fields (for example an oversized `id`) cannot fit in 160 KB
-            // without corrupting identifiers: skip the row with continuation metadata.
-            const skippedEnvelope = envelopeForCount(envelope, 0);
+            // without corrupting identifiers: skip the row and advance `offset` so structured
+            // `offset + returned` pagination moves past it without stalling.
+            const skippedEnvelope: HistoryEnvelope = {
+                ...envelopeForCount(envelope, 0),
+                offset: envelope.offset + 1
+            };
             const hasMore = rowsOmitted || envelope.offset + 1 < envelope.total;
             const skipExtra = skippedOversizedRowNote(envelope.offset, hasMore);
             const fittedEmpty = fitEmptyEnvelope(
@@ -681,6 +700,7 @@ function budgetHistoryPage(
             return {
                 items: [],
                 returned: fittedEmpty.envelope.returned,
+                offset: fittedEmpty.envelope.offset,
                 truncated: fittedEmpty.envelope.truncated,
                 degraded: fittedEmpty.envelope.degraded,
                 counts: fittedEmpty.envelope.counts,
@@ -712,6 +732,7 @@ function budgetHistoryPage(
         return {
             items: workingItems,
             returned: workingEnvelope.returned,
+            offset: workingEnvelope.offset,
             truncated: workingEnvelope.truncated,
             degraded: workingEnvelope.degraded,
             counts: workingEnvelope.counts,
@@ -787,6 +808,7 @@ function budgetHistoryPage(
         return {
             items: afterReasons,
             returned: workingEnvelope.returned,
+            offset: workingEnvelope.offset,
             truncated: workingEnvelope.truncated,
             degraded: workingEnvelope.degraded,
             counts: workingEnvelope.counts,
@@ -866,6 +888,7 @@ function budgetHistoryPage(
     return {
         items: budgetedItems,
         returned: workingEnvelope.returned,
+        offset: workingEnvelope.offset,
         truncated: workingEnvelope.truncated,
         degraded: workingEnvelope.degraded,
         counts: workingEnvelope.counts,
@@ -1039,6 +1062,7 @@ export async function buildGetHistory(
         ...shaped,
         items: budgeted.items,
         returned: budgeted.returned,
+        offset: budgeted.offset,
         truncated: budgeted.truncated,
         degraded: budgeted.degraded,
         counts: budgeted.counts,
@@ -1152,6 +1176,7 @@ export function readEventLog(
         ...shaped,
         items: budgeted.items,
         returned: budgeted.returned,
+        offset: budgeted.offset,
         truncated: budgeted.truncated,
         degraded: budgeted.degraded,
         counts: budgeted.counts,
