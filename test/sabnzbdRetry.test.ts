@@ -118,15 +118,20 @@ describe('sabnzbd findRetryTarget', () => {
         }
     });
 
-    it('omits reason when fail_message holds only dangerous code points and truncates long angle brackets cleanly', async () => {
-        const { adapter: emptyAdapter } = fixed([], [{ ...failed, fail_message: '\u200b\u202e' }]);
-        const emptyTarget = await emptyAdapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
-        expect(emptyTarget.reason).toBeUndefined();
+    it('omits reason when fail_message holds only dangerous code points', async () => {
+        const { adapter } = fixed([], [{ ...failed, fail_message: '\u200b\u202e' }]);
 
-        const { adapter: longAdapter } = fixed([], [{ ...failed, fail_message: `${'<'.repeat(800)}😀` }]);
-        const longTarget = await longAdapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
-        expect(longTarget.reason).toBeDefined();
-        expect(longTarget.reason).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        const target = await adapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
+
+        expect(target.reason).toBeUndefined();
+    });
+
+    it('truncates a long angle-bracket fail_message on an escape boundary', async () => {
+        const { adapter } = fixed([], [{ ...failed, fail_message: '<'.repeat(800) }]);
+
+        const target = await adapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
+
+        expect(target.reason).toMatch(/^<<untrusted:sabnzbd\.fail_message>>(?:\\u003c)+…\[truncated\]<<\/>>$/);
     });
 
     it('refuses a queue job that has not failed', async () => {
