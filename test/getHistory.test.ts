@@ -1165,7 +1165,6 @@ describe('SABnzbd history', () => {
             ),
             { detail: 'full', limit: 100 }
         );
-        expect(payloadBytes(cjkHeavyPage)).toBeLessThanOrEqual(160_000);
         expectWithinBudget(cjkHeavyPage, 40_000);
         const cjkStructured = cjkHeavyPage.structuredContent as {
             items: Array<{ id: string; title: string }>;
@@ -1182,6 +1181,8 @@ describe('SABnzbd history', () => {
         expect(cjkStructured.offset).toBe(0);
         expect(cjkStructured.truncated).toBe(true);
         expect(cjkStructured.note).toContain('omitted');
+        expect(cjkStructured.note).toMatch(/details/i);
+        expect(cjkStructured.note).toContain('smaller limit');
         expect(cjkStructured.note).toContain(`offset ${cjkStructured.returned}`);
         expect(cjkHeavyPage.content[0]?.text).toContain(`${cjkStructured.returned} of 100 history entries`);
         expect(cjkHeavyPage.content[0]?.text).toContain('omitted');
@@ -1386,7 +1387,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         const adapter = new RadarrAdapter(keyed(7878), serving({ '/api/v3/history': { records: radarrRecords, totalRecords: 100 } }));
 
         const page1 = await callRegistered([adapter], { detail: 'full', limit: 100, offset: 0 });
-        expect(payloadBytes(page1)).toBeLessThanOrEqual(160_000);
         expectWithinBudget(page1, 40_000);
         const s1 = page1.structuredContent as {
             items: Array<{ id: string; title: string }>;
@@ -1408,7 +1408,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
 
         // Paginating from the reported continuation offset yields the exact remaining rows with no gap or overlap.
         const page2 = await callRegistered([adapter], { detail: 'full', limit: 100, offset: s1.returned });
-        expect(payloadBytes(page2)).toBeLessThanOrEqual(160_000);
         expectWithinBudget(page2, 40_000);
         const s2 = page2.structuredContent as typeof s1;
         expect(s2.offset).toBe(s1.returned);
@@ -1428,7 +1427,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
             serving({ '/api/v3/history': { records: ascii520Records, totalRecords: 100 } })
         );
         const asciiPage = await callRegistered([asciiAdapter], { detail: 'full', limit: 100, offset: 0 });
-        expect(payloadBytes(asciiPage)).toBeLessThanOrEqual(160_000);
         expectWithinBudget(asciiPage, 40_000);
         const asciiStructured = asciiPage.structuredContent as typeof s1;
         expect(asciiStructured.returned).toBe(asciiStructured.items.length);
@@ -1463,7 +1461,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
 
         for (const detail of ['minimal', 'standard', 'full'] as const) {
             const cjk500 = await callRegistered(cjkAdapters, { detail, limit: 500, offset: 0 });
-            expect(payloadBytes(cjk500)).toBeLessThanOrEqual(160_000);
             expectWithinBudget(cjk500, 40_000);
             const cjkS = cjk500.structuredContent as {
                 items: unknown[];
@@ -1480,7 +1477,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
             expect(cjkS.note).toContain(`offset ${cjkS.returned}`);
 
             const ascii500 = await callRegistered(asciiAdapters, { detail, limit: 500, offset: 0 });
-            expect(payloadBytes(ascii500)).toBeLessThanOrEqual(160_000);
             expectWithinBudget(ascii500, 40_000);
             const asciiS = ascii500.structuredContent as typeof cjkS;
             expect(asciiS.total).toBe(500);
@@ -1491,12 +1487,28 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
             expect(asciiS.note).toContain(`offset ${asciiS.returned}`);
         }
 
-        // Monotonicity: raising limit from 100 to 500 on the same dataset never returns fewer rows.
-        const cjk100 = await callRegistered(cjkAdapters, { detail: 'full', limit: 100, offset: 0 });
-        const cjk500 = await callRegistered(cjkAdapters, { detail: 'full', limit: 500, offset: 0 });
-        expect((cjk500.structuredContent as { returned: number }).returned).toBeGreaterThanOrEqual(
-            (cjk100.structuredContent as { returned: number }).returned
-        );
+        // Strict monotonicity right at the 160,000-byte boundary: if 100 rows fit just below
+        // 160,000 bytes without a note, asking for 101 rows must still return 100 rows (never 99).
+        const boundarySlots = Array.from({ length: 101 }, (_, i) => ({
+            nzo_id: `SABnzbd_nzo_b_${String(i).padStart(3, '0')}`,
+            name: `${'B'.repeat(664)}_${String(i).padStart(3, '0')}`,
+            status: 'Completed',
+            completed: 1_788_000_000 + i
+        }));
+        const boundaryAdapters = [
+            new SabnzbdAdapter({ ...sabConfig, name: 'sab1' }, answering({ history: { slots: boundarySlots.slice(0, 51) } })),
+            new SabnzbdAdapter({ ...sabConfig, name: 'sab2' }, answering({ history: { slots: boundarySlots.slice(51) } }))
+        ];
+        const at100 = await callRegistered(boundaryAdapters, { detail: 'full', limit: 100, offset: 0 });
+        const at101 = await callRegistered(boundaryAdapters, { detail: 'full', limit: 101, offset: 0 });
+        expectWithinBudget(at100, 40_000);
+        expectWithinBudget(at101, 40_000);
+        const bytes100 = payloadBytes(at100);
+        expect(bytes100).toBeGreaterThan(159_800);
+        expect(bytes100).toBeLessThanOrEqual(160_000);
+        expect((at100.structuredContent as { returned: number }).returned).toBe(100);
+        expect((at101.structuredContent as { returned: number }).returned).toBe(100);
+        expect((at101.structuredContent as { truncated: boolean }).truncated).toBe(true);
 
         // Non-zero offset computes continuation offset as `offset + returned`.
         const offsetPage = await callRegistered(cjkAdapters, { detail: 'full', limit: 100, offset: 20 });
@@ -1513,9 +1525,9 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         expect(offsetS.note).toContain(`offset ${20 + offsetS.returned}`);
     });
 
-    it('keeps failure diagnostics when dropping trailing rows leaves headroom and avoids claiming diagnostics were omitted', async () => {
-        // 1 failed row (newest) + 99 completed long-title rows: dropping trailing rows brings the
-        // baseline below 159 KB with enough headroom to retain the failed row's reason and downloadLog.
+    it('preserves totalIsUpperBound and keeps failure diagnostics when dropping rows leaves headroom', async () => {
+        // 1 failed row (newest) + 99 completed 600-CJK-char rows: dropping trailing rows brings the
+        // baseline below 159 KB with headroom to keep the failed row's reason and downloadLog.
         const slots = Array.from({ length: 100 }, (_, i) => {
             if (i === 99) {
                 return {
@@ -1539,7 +1551,6 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
             limit: 100,
             offset: 0
         });
-        expect(payloadBytes(res)).toBeLessThanOrEqual(160_000);
         expectWithinBudget(res, 40_000);
         const structured = res.structuredContent as {
             items: Array<{ id: string; reason?: string; downloadLog?: string[] }>;
@@ -1554,34 +1565,71 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         expect(structured.items[0]?.downloadLog?.[0]).toContain('news1.example.test=250 MB');
         expect(structured.note).toContain(`offset ${structured.returned}`);
         expect(structured.note).not.toContain('failure details');
+
+        // `atMost` (`totalIsUpperBound`) stays accurate when baseline rows are omitted.
+        const atMostAdapter = {
+            id: 'radarr',
+            type: 'radarr',
+            testConnection: async () => ({ ok: true, service: 'radarr', latency_ms: 1 }),
+            getVersion: async () => '4.7.5',
+            readHistory: async () => ({
+                items: Array.from({ length: 100 }, (_, i) => ({
+                    service: 'radarr',
+                    id: String(i + 1),
+                    at: new Date(Date.UTC(2026, 7, 1) + i * 60_000).toISOString(),
+                    event: 'grabbed' as const,
+                    title: `<<untrusted:radarr.sourceTitle>>${'映'.repeat(240)}_${i}<</>>`
+                })),
+                total: 250,
+                atMost: true as const
+            })
+        } as unknown as ServiceAdapter;
+        const atMostRes = await callRegistered([atMostAdapter], { detail: 'full', limit: 100, offset: 0 });
+        expectWithinBudget(atMostRes, 40_000);
+        const atMostS = atMostRes.structuredContent as {
+            returned: number;
+            total: number;
+            totalIsUpperBound?: true;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(atMostS.totalIsUpperBound).toBe(true);
+        expect(atMostS.returned).toBeLessThan(100);
+        expect(atMostS.truncated).toBe(true);
+        expect(atMostS.note).toContain(`offset ${atMostS.returned}`);
+        expect(atMostRes.content[0]?.text).toMatch(new RegExp(`^${atMostS.returned} of at most 250 history entries`));
     });
 
-    it('trims a single oversized row so pagination still advances within 40,000 tokens', async () => {
-        const makeStubAdapter = (items: Array<Record<string, unknown>>): ServiceAdapter =>
+    it('handles single oversized rows, unfenced titles, near-ceiling metadata, and un-fittable ids within 40,000 tokens', async () => {
+        const makeStubAdapter = (items: Array<Record<string, unknown>>, id = 'radarr'): ServiceAdapter =>
             ({
-                id: 'radarr',
-                type: 'radarr',
-                testConnection: async () => ({ ok: true, service: 'radarr', latency_ms: 1 }),
+                id,
+                type: id.split('/')[0],
+                testConnection: async () => ({ ok: true, service: id, latency_ms: 1 }),
                 getVersion: async () => '5.0.0',
                 readHistory: async () => ({ items, total: items.length })
             }) as unknown as ServiceAdapter;
 
-        // Single row with a >160 KB fenced title containing `<` escapes and astral emoji.
-        const hugeFencedTitle = `<<untrusted:radarr.sourceTitle>>${'\\u003c😀'.repeat(15_000)}<</>>`;
-        const oneOversized = makeStubAdapter([
-            {
-                service: 'radarr',
-                id: '1',
-                at: '2026-08-01T10:00:00Z',
-                event: 'grabbed',
-                title: hugeFencedTitle
-            }
-        ]);
-        const singleRes = await callRegistered([oneOversized], { detail: 'full', limit: 50, offset: 0 });
-        expect(payloadBytes(singleRes)).toBeLessThanOrEqual(160_000);
+        // Single failed download-client row with a >160 KB fenced title containing `<` escapes and
+        // astral emoji: trims title safely and preserves the short failure `reason`.
+        const hugeFencedTitle = `<<untrusted:sabnzbd.title>>${'\\u003c😀'.repeat(15_000)}<</>>`;
+        const oneFailedOversized = makeStubAdapter(
+            [
+                {
+                    service: 'sabnzbd',
+                    id: 'nzo_1',
+                    at: '2026-08-01T10:00:00Z',
+                    event: 'failed',
+                    title: hugeFencedTitle,
+                    reason: '<<untrusted:sabnzbd.fail_message>>Aborted, cannot be completed<</>>'
+                }
+            ],
+            'sabnzbd'
+        );
+        const singleRes = await callRegistered([oneFailedOversized], { detail: 'full', limit: 50, offset: 0 });
         expectWithinBudget(singleRes, 40_000);
         const singleS = singleRes.structuredContent as {
-            items: Array<{ title: string }>;
+            items: Array<{ title: string; reason?: string }>;
             returned: number;
             total: number;
             truncated: boolean;
@@ -1590,21 +1638,37 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         expect(singleS.returned).toBe(1);
         expect(singleS.total).toBe(1);
         expect(singleS.truncated).toBe(false);
-        expect(singleS.items[0]?.title.startsWith('<<untrusted:radarr.sourceTitle>>')).toBe(true);
+        expect(singleS.items[0]?.title.startsWith('<<untrusted:sabnzbd.title>>')).toBe(true);
         expect(singleS.items[0]?.title.endsWith('…[truncated]<</>>')).toBe(true);
         expect(singleS.items[0]?.title).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        expect(singleS.items[0]?.reason).toContain('Aborted, cannot be completed');
         expect(singleS.note).toContain('trimmed');
 
-        // Multi-row list where row 0's non-title fields alone exceed 160 KB falls back to minimal fields
-        // for row 0 and marks remaining rows as omitted with `offset 1`.
-        const hugeNonTitle = makeStubAdapter([
+        // Unfenced oversized title with astral emoji exercises `trimPlainLine` without splitting surrogates.
+        const plainOversized = makeStubAdapter([
             {
                 service: 'radarr',
                 id: '1',
                 at: '2026-08-01T10:00:00Z',
                 event: 'grabbed',
-                title: '<<untrusted:radarr.sourceTitle>>Oversized.Metadata.Row<</>>',
-                guid: 'g'.repeat(170_000)
+                title: '😀'.repeat(30_000)
+            }
+        ]);
+        const plainRes = await callRegistered([plainOversized], { detail: 'full', limit: 50, offset: 0 });
+        expectWithinBudget(plainRes, 40_000);
+        const plainTitle = (plainRes.structuredContent as { items: Array<{ title: string }> }).items[0]!.title;
+        expect(plainTitle).toMatch(/^(?:😀)+…\[truncated\]$/u);
+
+        // Non-title metadata leaving only ~40 bytes (too small for a fenced truncated title) must
+        // fall back to `minimal` projection and keep the title rather than blanking `title` to "".
+        const nearCeilingMeta = makeStubAdapter([
+            {
+                service: 'radarr',
+                id: '1',
+                at: '2026-08-01T10:00:00Z',
+                event: 'grabbed',
+                title: '<<untrusted:radarr.sourceTitle>>Keep.This.Title<</>>',
+                guid: 'g'.repeat(159_650)
             },
             {
                 service: 'radarr',
@@ -1614,8 +1678,7 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
                 title: '<<untrusted:radarr.sourceTitle>>Second.Row<</>>'
             }
         ]);
-        const multiRes = await callRegistered([hugeNonTitle], { detail: 'full', limit: 50, offset: 0 });
-        expect(payloadBytes(multiRes)).toBeLessThanOrEqual(160_000);
+        const multiRes = await callRegistered([nearCeilingMeta], { detail: 'full', limit: 50, offset: 0 });
         expectWithinBudget(multiRes, 40_000);
         const multiS = multiRes.structuredContent as {
             items: Array<{ id: string; title: string; guid?: string }>;
@@ -1628,6 +1691,86 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         expect(multiS.total).toBe(2);
         expect(multiS.truncated).toBe(true);
         expect(multiS.items[0]?.guid).toBeUndefined();
+        expect(multiS.items[0]?.title).toBe('<<untrusted:radarr.sourceTitle>>Keep.This.Title<</>>');
         expect(multiS.note).toContain('offset 1');
+
+        // Paginating onto an oversized row at offset > 0 trims that row and does not claim more rows follow.
+        const secondOversized = makeStubAdapter([
+            {
+                service: 'radarr',
+                id: '1',
+                at: '2026-08-01T10:00:00Z',
+                event: 'grabbed',
+                title: '<<untrusted:radarr.sourceTitle>>Normal.First.Row<</>>'
+            },
+            {
+                service: 'radarr',
+                id: '2',
+                at: '2026-08-01T09:00:00Z',
+                event: 'grabbed',
+                title: `<<untrusted:radarr.sourceTitle>>${'X'.repeat(120_000)}<</>>`
+            }
+        ]);
+        const p1 = await callRegistered([secondOversized], { detail: 'full', limit: 50, offset: 0 });
+        expectWithinBudget(p1, 40_000);
+        const p1S = p1.structuredContent as { returned: number; truncated: boolean; note?: string };
+        expect(p1S.returned).toBe(1);
+        expect(p1S.truncated).toBe(true);
+        expect(p1S.note).toContain('offset 1');
+        const p2 = await callRegistered([secondOversized], { detail: 'full', limit: 50, offset: 1 });
+        expectWithinBudget(p2, 40_000);
+        const p2S = p2.structuredContent as {
+            items: Array<{ id: string; title: string }>;
+            returned: number;
+            offset: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(p2S.returned).toBe(1);
+        expect(p2S.offset).toBe(1);
+        expect(p2S.truncated).toBe(true);
+        expect(p2S.items[0]?.id).toBe('2');
+        expect(p2S.items[0]?.title.endsWith('…[truncated]<</>>')).toBe(true);
+        expect(p2S.note).toContain('trimmed');
+        expect(p2S.note).not.toContain('remaining rows');
+
+        // Pathological 160 KB required `id` is skipped with continuation metadata instead of exceeding
+        // 160 KB or returning a truncated identifier, and an oversized empty-page `counts` key is bounded.
+        const hugeIdAdapter = makeStubAdapter(
+            [
+                {
+                    service: 'sabnzbd',
+                    id: 'n'.repeat(160_000),
+                    at: '2026-08-01T10:00:00Z',
+                    event: 'failed',
+                    title: '<<untrusted:sabnzbd.title>>Bad.Id.Row<</>>'
+                },
+                {
+                    service: 'sabnzbd',
+                    id: 'nzo_good',
+                    at: '2026-08-01T09:00:00Z',
+                    event: 'imported',
+                    title: '<<untrusted:sabnzbd.title>>Good.Row<</>>'
+                }
+            ],
+            'sabnzbd'
+        );
+        const hugeIdRes = await callRegistered([hugeIdAdapter], { detail: 'full', limit: 50, offset: 0 });
+        expectWithinBudget(hugeIdRes, 40_000);
+        const hugeIdS = hugeIdRes.structuredContent as {
+            items: unknown[];
+            returned: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(hugeIdS.items).toEqual([]);
+        expect(hugeIdS.returned).toBe(0);
+        expect(hugeIdS.truncated).toBe(true);
+        expect(hugeIdS.note).toContain('offset 1');
+
+        const hugeInstanceEmpty = makeStubAdapter([], `radarr/${'x'.repeat(160_000)}`);
+        const emptyRes = await callRegistered([hugeInstanceEmpty], { detail: 'full', limit: 50, offset: 0 });
+        expectWithinBudget(emptyRes, 40_000);
+        expect((emptyRes.structuredContent as { counts: Record<string, number> }).counts).toEqual({});
     });
 });

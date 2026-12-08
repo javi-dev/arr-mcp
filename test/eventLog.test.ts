@@ -212,7 +212,6 @@ describe('get_history over the event log', () => {
         };
 
         const enabledPage = await callWebhookTool(true, { limit: 100, offset: 0 });
-        expect(Buffer.byteLength(JSON.stringify(enabledPage), 'utf8')).toBeLessThanOrEqual(160_000);
         expectWithinBudget(enabledPage, 40_000);
         const s1 = enabledPage.structuredContent as {
             items: Array<{ id: string }>;
@@ -235,13 +234,98 @@ describe('get_history over the event log', () => {
         expect(s1.returned + s2.returned).toBe(100);
 
         const disabledPage = await callWebhookTool(false, { limit: 100, offset: 0 });
-        expect(Buffer.byteLength(JSON.stringify(disabledPage), 'utf8')).toBeLessThanOrEqual(160_000);
         expectWithinBudget(disabledPage, 40_000);
         const sOff = disabledPage.structuredContent as typeof s1;
         expect(sOff.returned).toBeLessThan(100);
         expect(sOff.truncated).toBe(true);
         expect(sOff.note).toMatch(/off/);
         expect(sOff.note).toContain(`offset ${sOff.returned}`);
+    });
+
+    it('preserves legacy <</untrusted>> fences and unknown rawEvent when trimming an oversized webhook row', async () => {
+        const legacyStore = WebhookEvents.ephemeral();
+        try {
+            const callLegacyWebhook = async (enabled: boolean) => {
+                let handler:
+                    | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+                    | undefined;
+                const server = {
+                    registerTool(_name: string, _config: unknown, h: typeof handler) {
+                        handler = h;
+                    }
+                };
+                registerGetHistory(server as never, adapters, { store: legacyStore, enabled });
+                return await handler!({ source: 'webhooks', detail: 'full', limit: 50, offset: 0 });
+            };
+
+            // Pre-#524 stored webhook row with legacy `<</untrusted>>` fence and oversized title.
+            legacyStore.record(
+                {
+                    service: 'radarr',
+                    at: recently(1),
+                    event: 'grabbed',
+                    title: `<<untrusted:radarr.title>>${'\\u003c映'.repeat(15_000)}<</untrusted>>`,
+                    mediaId: '42'
+                },
+                30
+            );
+            const legacyOff = await callLegacyWebhook(false);
+            expectWithinBudget(legacyOff, 40_000);
+            const legacyS = legacyOff.structuredContent as {
+                items: Array<{ title: string }>;
+                returned: number;
+                truncated: boolean;
+                note?: string;
+            };
+            expect(legacyS.returned).toBe(1);
+            expect(legacyS.truncated).toBe(false);
+            expect(legacyS.items[0]?.title.startsWith('<<untrusted:radarr.title>>')).toBe(true);
+            expect(legacyS.items[0]?.title.endsWith('…[truncated]<</untrusted>>')).toBe(true);
+            expect(legacyS.items[0]?.title).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/untrusted>>$/);
+            expect(legacyS.note).toMatch(/off/);
+            expect(legacyS.note).toContain('trimmed');
+
+            // Unknown webhook event forced into minimal fallback by oversized metadata still keeps `rawEvent`.
+            const unknownStore = WebhookEvents.ephemeral();
+            try {
+                unknownStore.record(
+                    {
+                        service: 'radarr',
+                        at: recently(1),
+                        event: 'unknown',
+                        rawEvent: 'CustomHealthCheck',
+                        title: '<<untrusted:radarr.title>>Legacy.Unknown.Row<</untrusted>>',
+                        quality: 'Q'.repeat(165_000)
+                    },
+                    30
+                );
+                let handler:
+                    | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+                    | undefined;
+                const server = {
+                    registerTool(_name: string, _config: unknown, h: typeof handler) {
+                        handler = h;
+                    }
+                };
+                registerGetHistory(server as never, adapters, { store: unknownStore, enabled: true });
+                const res = await handler!({ source: 'webhooks', detail: 'full', limit: 50, offset: 0 });
+                expectWithinBudget(res, 40_000);
+                const structured = res.structuredContent as {
+                    items: Array<{ rawEvent?: string; title: string; quality?: string }>;
+                    returned: number;
+                    truncated: boolean;
+                };
+                expect(structured.returned).toBe(1);
+                expect(structured.truncated).toBe(false);
+                expect(structured.items[0]?.rawEvent).toBe('CustomHealthCheck');
+                expect(structured.items[0]?.quality).toBeUndefined();
+                expect(res.content[0]?.text).toContain('CustomHealthCheck');
+            } finally {
+                unknownStore.close();
+            }
+        } finally {
+            legacyStore.close();
+        }
     });
 });
 
