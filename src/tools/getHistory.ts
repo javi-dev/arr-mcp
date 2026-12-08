@@ -62,8 +62,8 @@ const SinceSchema = z
  * MCP response ceiling on every page: if baseline rows alone exceed 160,000
  * bytes (for example long release titles on large pages), trailing rows are
  * omitted with accurate `returned`, `truncated: true`, and continuation
- * `offset` in `note` (and an oversized single row is trimmed so pagination
- * still advances). Any remaining room is allocated to optional failure
+ * `offset` in `note` when it fits (and an oversized single row is trimmed so
+ * pagination still advances). Any remaining room is allocated to optional failure
  * diagnostics (`reason` and `downloadLog`), accounting for fixed per-row field
  * overhead and the omission `note`.
  */
@@ -630,61 +630,61 @@ function budgetHistoryPage(
             rowsOmitted = items.length > 1;
             const singleEnvelope = envelopeForCount(envelope, 1);
             const nextOffset = envelope.offset + 1;
-            const primaryExtra = rowsOmitted
-                ? singleRowAndRowsOmittedNote(nextOffset)
-                : SINGLE_ROW_TRIMMED_NOTE;
-            const preferredNote = joinNote(existingNote, primaryExtra);
-            const fittedRow = fitSingleOversizedRow(
-                baseItems[0]!,
-                items[0]!,
-                budgetFailureDiagnostics,
-                envelope,
-                formatSummary,
-                formatLine,
-                preferredNote
-            );
-            if (fittedRow === null) {
-                // Even required row fields (for example an oversized `id`) cannot fit in 160 KB
-                // without corrupting identifiers: skip the row with continuation metadata.
-                const skippedEnvelope = envelopeForCount(envelope, 0);
-                const hasMore = rowsOmitted || envelope.offset + 1 < envelope.total;
-                const skipExtra = skippedOversizedRowNote(envelope.offset, hasMore);
-                const fittedEmpty = fitEmptyEnvelope(
-                    skippedEnvelope,
+            const rawCandidates = rowsOmitted
+                ? [
+                      joinNote(existingNote, singleRowAndRowsOmittedNote(nextOffset)),
+                      joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
+                      existingNote,
+                      undefined
+                  ]
+                : [
+                      joinNote(existingNote, SINGLE_ROW_TRIMMED_NOTE),
+                      joinNote(existingNote, SHORT_OMITTED_NOTE),
+                      existingNote,
+                      undefined
+                  ];
+            const seenNotes = new Set<string | undefined>();
+            for (const candidateNote of rawCandidates) {
+                if (seenNotes.has(candidateNote)) continue;
+                seenNotes.add(candidateNote);
+                const fittedRow = fitSingleOversizedRow(
+                    baseItems[0]!,
+                    items[0]!,
+                    budgetFailureDiagnostics,
+                    envelope,
                     formatSummary,
                     formatLine,
-                    joinNote(existingNote, skipExtra)
+                    candidateNote
                 );
-                return {
-                    items: [],
-                    returned: fittedEmpty.envelope.returned,
-                    truncated: fittedEmpty.envelope.truncated,
-                    degraded: fittedEmpty.envelope.degraded,
-                    counts: fittedEmpty.envelope.counts,
-                    ...(fittedEmpty.note === undefined ? {} : { note: fittedEmpty.note })
-                };
+                if (fittedRow !== null) {
+                    return {
+                        items: [fittedRow],
+                        returned: singleEnvelope.returned,
+                        truncated: singleEnvelope.truncated,
+                        degraded: singleEnvelope.degraded,
+                        counts: singleEnvelope.counts,
+                        ...(candidateNote === undefined ? {} : { note: candidateNote })
+                    };
+                }
             }
-            const finalItems = [fittedRow];
-            const note = pickFittingNote(
-                finalItems,
-                singleEnvelope,
-                rowsOmitted
-                    ? [
-                          preferredNote,
-                          primaryExtra,
-                          joinNote(existingNote, shortRowsOmittedNote(nextOffset)),
-                          shortRowsOmittedNote(nextOffset),
-                          existingNote
-                      ]
-                    : [preferredNote, primaryExtra, joinNote(existingNote, SHORT_OMITTED_NOTE), SHORT_OMITTED_NOTE, existingNote]
+            // Even required row fields (for example an oversized `id`) cannot fit in 160 KB
+            // without corrupting identifiers: skip the row with continuation metadata.
+            const skippedEnvelope = envelopeForCount(envelope, 0);
+            const hasMore = rowsOmitted || envelope.offset + 1 < envelope.total;
+            const skipExtra = skippedOversizedRowNote(envelope.offset, hasMore);
+            const fittedEmpty = fitEmptyEnvelope(
+                skippedEnvelope,
+                formatSummary,
+                formatLine,
+                joinNote(existingNote, skipExtra)
             );
             return {
-                items: finalItems,
-                returned: singleEnvelope.returned,
-                truncated: singleEnvelope.truncated,
-                degraded: singleEnvelope.degraded,
-                counts: singleEnvelope.counts,
-                ...(note === undefined ? {} : { note })
+                items: [],
+                returned: fittedEmpty.envelope.returned,
+                truncated: fittedEmpty.envelope.truncated,
+                degraded: fittedEmpty.envelope.degraded,
+                counts: fittedEmpty.envelope.counts,
+                ...(fittedEmpty.note === undefined ? {} : { note: fittedEmpty.note })
             };
         }
 

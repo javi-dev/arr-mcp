@@ -1506,9 +1506,30 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         const bytes100 = payloadBytes(at100);
         expect(bytes100).toBeGreaterThan(159_800);
         expect(bytes100).toBeLessThanOrEqual(160_000);
-        expect((at100.structuredContent as { returned: number }).returned).toBe(100);
-        expect((at101.structuredContent as { returned: number }).returned).toBe(100);
-        expect((at101.structuredContent as { truncated: boolean }).truncated).toBe(true);
+        const s100 = at100.structuredContent as { offset: number; returned: number; total: number; truncated: boolean; note?: string };
+        const s101 = at101.structuredContent as typeof s100;
+        expect(s100).toMatchObject({ offset: 0, returned: 100, total: 101, truncated: true });
+        expect(s101).toMatchObject({ offset: 0, returned: 100, total: 101, truncated: true });
+        expect(s101.note).toBe('Rows omitted; offset 100 continues.');
+
+        // Pushing 100 rows to 159,974 bytes (+30 ASCII chars on the newest title) leaves no room
+        // even for the short continuation note; `limit: 101` still stays monotonic at 100 rows
+        // with `note: undefined` and exact pagination fields (`offset + returned < total`).
+        const tighterSlots = boundarySlots.map((slot, i) =>
+            i === 100 ? { ...slot, name: `${slot.name}${'X'.repeat(30)}` } : slot
+        );
+        const tighterAdapters = [
+            new SabnzbdAdapter({ ...sabConfig, name: 'sab1' }, answering({ history: { slots: tighterSlots.slice(0, 51) } })),
+            new SabnzbdAdapter({ ...sabConfig, name: 'sab2' }, answering({ history: { slots: tighterSlots.slice(51) } }))
+        ];
+        const tighter100 = await callRegistered(tighterAdapters, { detail: 'full', limit: 100, offset: 0 });
+        const tighter101 = await callRegistered(tighterAdapters, { detail: 'full', limit: 101, offset: 0 });
+        expectWithinBudget(tighter100, 40_000);
+        expectWithinBudget(tighter101, 40_000);
+        expect(payloadBytes(tighter100)).toBeGreaterThan(159_950);
+        const st101 = tighter101.structuredContent as typeof s100;
+        expect(st101).toMatchObject({ offset: 0, returned: 100, total: 101, truncated: true });
+        expect(st101.note).toBeUndefined();
 
         // Non-zero offset computes continuation offset as `offset + returned`.
         const offsetPage = await callRegistered(cjkAdapters, { detail: 'full', limit: 100, offset: 20 });
@@ -1767,6 +1788,41 @@ describe('get_history response budget when baseline rows exceed 160 KB (#55)', (
         expect(hugeIdS.returned).toBe(0);
         expect(hugeIdS.truncated).toBe(true);
         expect(hugeIdS.note).toContain('offset 1');
+
+        // Near-ceiling SABnzbd id + long title: `limit: 2` tries shorter notes before skipping, so
+        // both `limit: 1` and `limit: 2` keep the trimmed row with its id intact instead of skipping it.
+        const nearCeilingId = 'n'.repeat(159_550);
+        const nearCeilingIdAdapter = makeStubAdapter(
+            [
+                {
+                    service: 'sabnzbd',
+                    id: nearCeilingId,
+                    at: '2026-08-01T10:00:00Z',
+                    event: 'failed',
+                    title: `<<untrusted:sabnzbd.title>>${'T'.repeat(2_000)}<</>>`
+                },
+                {
+                    service: 'sabnzbd',
+                    id: 'nzo_next',
+                    at: '2026-08-01T09:00:00Z',
+                    event: 'imported',
+                    title: '<<untrusted:sabnzbd.title>>Next.Row<</>>'
+                }
+            ],
+            'sabnzbd'
+        );
+        const nearLimit1 = await callRegistered([nearCeilingIdAdapter], { detail: 'full', limit: 1, offset: 0 });
+        const nearLimit2 = await callRegistered([nearCeilingIdAdapter], { detail: 'full', limit: 2, offset: 0 });
+        expectWithinBudget(nearLimit1, 40_000);
+        expectWithinBudget(nearLimit2, 40_000);
+        const nearS1 = nearLimit1.structuredContent as { items: Array<{ id: string }>; returned: number; truncated: boolean };
+        const nearS2 = nearLimit2.structuredContent as { items: Array<{ id: string }>; returned: number; truncated: boolean; note?: string };
+        expect(nearS1.returned).toBe(1);
+        expect(nearS1.items[0]?.id).toBe(nearCeilingId);
+        expect(nearS2.returned).toBe(1);
+        expect(nearS2.truncated).toBe(true);
+        expect(nearS2.items[0]?.id).toBe(nearCeilingId);
+        expect(nearS2.note).toContain('offset 1');
 
         const hugeInstanceEmpty = makeStubAdapter([], `radarr/${'x'.repeat(160_000)}`);
         const emptyRes = await callRegistered([hugeInstanceEmpty], { detail: 'full', limit: 50, offset: 0 });
