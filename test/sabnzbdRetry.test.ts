@@ -95,6 +95,40 @@ describe('sabnzbd findRetryTarget', () => {
         expect(history?.params.has('limit')).toBe(false);
     });
 
+    it('scrubs URL query secrets, userinfo, and dangerous-char obfuscation from fail_message', async () => {
+        const querySecret = 'retry-query-secret-1111';
+        const userinfoSecret = 'retry-userinfo-pass-2222';
+        const hiddenSecret = 'retry-zwsp-secret-3333';
+        const failMessage = [
+            `Fetch failed at https://indexer.example.test/api?t=get&apikey=${querySecret}`,
+            `and <https://user1:${userinfoSecret}@indexer.example.test/dl?id=42>`,
+            `and ht\u200btps://user1:${hiddenSecret}@indexer.example.test/nzb?apikey=${hiddenSecret}`
+        ].join(' ');
+        const { adapter } = fixed([], [{ ...failed, fail_message: failMessage }]);
+
+        const target = await adapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
+
+        expect(target.reason).toBeDefined();
+        expect(target.reason?.startsWith('<<untrusted:sabnzbd.fail_message>>')).toBe(true);
+        expect(target.reason?.endsWith('<</>>')).toBe(true);
+        expect(target.reason).toContain('Fetch failed at https://indexer.example.test/...');
+        expect(target.reason).toContain('\\u003chttps://indexer.example.test/...\\u003e');
+        for (const secret of [querySecret, userinfoSecret, hiddenSecret, 'user1:']) {
+            expect(target.reason).not.toContain(secret);
+        }
+    });
+
+    it('omits reason when fail_message holds only dangerous code points and truncates long angle brackets cleanly', async () => {
+        const { adapter: emptyAdapter } = fixed([], [{ ...failed, fail_message: '\u200b\u202e' }]);
+        const emptyTarget = await emptyAdapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
+        expect(emptyTarget.reason).toBeUndefined();
+
+        const { adapter: longAdapter } = fixed([], [{ ...failed, fail_message: `${'<'.repeat(800)}😀` }]);
+        const longTarget = await longAdapter.findRetryTarget('SABnzbd_nzo_old', { hasPassword: false });
+        expect(longTarget.reason).toBeDefined();
+        expect(longTarget.reason).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+    });
+
     it('refuses a queue job that has not failed', async () => {
         const { adapter } = fixed([{ nzo_id: 'q1', filename: 'Show.S01E01', status: 'Downloading', labels: [] }], []);
 
