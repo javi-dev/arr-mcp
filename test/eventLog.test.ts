@@ -13,8 +13,9 @@ import { WebhookEvents } from '../src/core/webhookEvents.ts';
 import { parseArrWebhook } from '../src/services/arrWebhook.ts';
 import type { ServiceAdapter } from '../src/services/types.ts';
 import { buildDiagnose } from '../src/tools/diagnose/index.ts';
-import { buildGetHistory, historyLine, readEventLog } from '../src/tools/getHistory.ts';
+import { buildGetHistory, historyLine, readEventLog, registerGetHistory } from '../src/tools/getHistory.ts';
 import { LibraryLoader } from '../src/tools/library.ts';
+import { expectWithinBudget } from './helpers/budget.ts';
 
 const FIXTURES = join(import.meta.dirname, 'fixtures', 'webhooks');
 const fixture = async (service: string, event: string): Promise<unknown> =>
@@ -180,6 +181,67 @@ describe('get_history over the event log', () => {
         expect(deleted?.externalIds).toEqual({ tmdb: 1182047, imdb: 'tt8368368' });
         expect(historyLine(deleted as NonNullable<typeof deleted>)).toContain('files deleted');
         expect(historyLine(health as NonNullable<typeof health>)).toContain('Health');
+    });
+
+    it('enforces the 40,000-token response budget on long-title webhook pages and preserves the off notice', async () => {
+        const baseTime = Date.now() - 2 * 3_600_000;
+        for (let i = 0; i < 100; i += 1) {
+            store.record(
+                {
+                    service: 'radarr',
+                    at: new Date(baseTime + i * 1_000).toISOString(),
+                    event: 'grabbed',
+                    title: `<<untrusted:radarr.title>>${'映'.repeat(240)}_${i}<</>>`,
+                    mediaId: String(1000 + i)
+                },
+                30
+            );
+        }
+
+        const callWebhookTool = async (enabled: boolean, args: Record<string, unknown>) => {
+            let handler:
+                | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+                | undefined;
+            const server = {
+                registerTool(_name: string, _config: unknown, h: typeof handler) {
+                    handler = h;
+                }
+            };
+            registerGetHistory(server as never, adapters, { store, enabled });
+            return await handler!({ source: 'webhooks', detail: 'full', limit: 100, offset: 0, ...args });
+        };
+
+        const enabledPage = await callWebhookTool(true, { limit: 100, offset: 0 });
+        expect(Buffer.byteLength(JSON.stringify(enabledPage), 'utf8')).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(enabledPage, 40_000);
+        const s1 = enabledPage.structuredContent as {
+            items: Array<{ id: string }>;
+            total: number;
+            returned: number;
+            offset: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(s1.total).toBe(100);
+        expect(s1.returned).toBe(s1.items.length);
+        expect(s1.returned).toBeGreaterThan(0);
+        expect(s1.returned).toBeLessThan(100);
+        expect(s1.truncated).toBe(true);
+        expect(s1.note).toContain(`offset ${s1.returned}`);
+
+        const nextPage = await callWebhookTool(true, { limit: 100, offset: s1.returned });
+        expectWithinBudget(nextPage, 40_000);
+        const s2 = nextPage.structuredContent as typeof s1;
+        expect(s1.returned + s2.returned).toBe(100);
+
+        const disabledPage = await callWebhookTool(false, { limit: 100, offset: 0 });
+        expect(Buffer.byteLength(JSON.stringify(disabledPage), 'utf8')).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(disabledPage, 40_000);
+        const sOff = disabledPage.structuredContent as typeof s1;
+        expect(sOff.returned).toBeLessThan(100);
+        expect(sOff.truncated).toBe(true);
+        expect(sOff.note).toMatch(/off/);
+        expect(sOff.note).toContain(`offset ${sOff.returned}`);
     });
 });
 

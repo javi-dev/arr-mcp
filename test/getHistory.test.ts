@@ -1145,7 +1145,8 @@ describe('SABnzbd history', () => {
         expect((noNoteResult.structuredContent as { note?: string }).note).toBeUndefined();
         expect(noNoteResult.content[0]?.text).not.toContain('omitted');
 
-        // When baseline titles exhaust the page budget, omitted diagnostics set a top-level `note`.
+        // When baseline titles exhaust the page budget, trailing rows are omitted with accurate
+        // truncation metadata so the full response stays within 40,000 tokens (160,000 bytes).
         const cjkHeavyPage = await callTool(
             new SabnzbdAdapter(
                 sabConfig,
@@ -1164,8 +1165,25 @@ describe('SABnzbd history', () => {
             ),
             { detail: 'full', limit: 100 }
         );
-        const cjkStructured = cjkHeavyPage.structuredContent as { note?: string };
+        expect(payloadBytes(cjkHeavyPage)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(cjkHeavyPage, 40_000);
+        const cjkStructured = cjkHeavyPage.structuredContent as {
+            items: Array<{ id: string; title: string }>;
+            total: number;
+            returned: number;
+            offset: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(cjkStructured.returned).toBe(cjkStructured.items.length);
+        expect(cjkStructured.returned).toBeGreaterThan(0);
+        expect(cjkStructured.returned).toBeLessThan(100);
+        expect(cjkStructured.total).toBe(100);
+        expect(cjkStructured.offset).toBe(0);
+        expect(cjkStructured.truncated).toBe(true);
         expect(cjkStructured.note).toContain('omitted');
+        expect(cjkStructured.note).toContain(`offset ${cjkStructured.returned}`);
+        expect(cjkHeavyPage.content[0]?.text).toContain(`${cjkStructured.returned} of 100 history entries`);
         expect(cjkHeavyPage.content[0]?.text).toContain('omitted');
 
         for (const scenario of [
@@ -1320,5 +1338,296 @@ describe('registerGetHistory webhook text omits history #<id>', () => {
 
         const full = await handler!({ source: 'webhooks', detail: 'full', limit: 50, offset: 0 });
         expect(full.content[0]?.text).not.toContain('history #');
+    });
+});
+
+describe('get_history response budget when baseline rows exceed 160 KB (#55)', () => {
+    const sabConfig = {
+        url: 'http://192.0.2.10:8080',
+        api_key: 'k',
+        timeout_ms: 10_000,
+        permissions: { safe_write: false, destructive: false }
+    } as const;
+    const answering = (body: unknown) => (async () => jsonResponse(body)) as unknown as typeof fetch;
+
+    const callRegistered = async (adapters: ServiceAdapter[], args: Record<string, unknown>) => {
+        let handler:
+            | ((a: Record<string, unknown>) => Promise<{ content: { type: string; text: string }[]; structuredContent: unknown }>)
+            | undefined;
+        const server = {
+            registerTool(_name: string, _config: unknown, h: typeof handler) {
+                handler = h;
+            }
+        };
+        registerGetHistory(server as never, adapters);
+        return await handler!({ source: 'services', detail: 'full', limit: 100, offset: 0, ...args });
+    };
+
+    const payloadBytes = (res: { content: { type: string; text: string }[]; structuredContent: unknown }) =>
+        Buffer.byteLength(JSON.stringify(res), 'utf8');
+
+    it('truncates 100-row CJK and 520-char ASCII pages to 40,000 tokens and continues cleanly by offset', async () => {
+        const radarrRecords = Array.from({ length: 100 }, (_, i) => ({
+            id: i + 1,
+            eventType: 'grabbed',
+            date: new Date(Date.UTC(2026, 7, 1, 0, 0, 0) + i * 60_000).toISOString(),
+            sourceTitle: `${'映'.repeat(240)}_${i}`,
+            movieId: 1000 + i,
+            quality: { quality: { name: 'Bluray-1080p' } },
+            customFormats: [{ name: 'HDR10Plus' }, { name: 'TrueHD-Atmos' }],
+            customFormatScore: 1500,
+            data: {
+                indexer: 'Indexer 1',
+                guid: `https://indexer.example.test/details/${i}`,
+                indexerId: 7,
+                downloadId: `dl-${String(i).padStart(8, '0')}`
+            }
+        }));
+        const adapter = new RadarrAdapter(keyed(7878), serving({ '/api/v3/history': { records: radarrRecords, totalRecords: 100 } }));
+
+        const page1 = await callRegistered([adapter], { detail: 'full', limit: 100, offset: 0 });
+        expect(payloadBytes(page1)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(page1, 40_000);
+        const s1 = page1.structuredContent as {
+            items: Array<{ id: string; title: string }>;
+            total: number;
+            returned: number;
+            offset: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(s1.returned).toBe(s1.items.length);
+        expect(s1.returned).toBeGreaterThan(0);
+        expect(s1.returned).toBeLessThan(100);
+        expect(s1.total).toBe(100);
+        expect(s1.offset).toBe(0);
+        expect(s1.truncated).toBe(true);
+        expect(s1.note).toContain(`offset ${s1.returned}`);
+        expect(s1.note).not.toContain('failure details');
+        expect(s1.items[0]?.title).toContain('映'.repeat(240));
+
+        // Paginating from the reported continuation offset yields the exact remaining rows with no gap or overlap.
+        const page2 = await callRegistered([adapter], { detail: 'full', limit: 100, offset: s1.returned });
+        expect(payloadBytes(page2)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(page2, 40_000);
+        const s2 = page2.structuredContent as typeof s1;
+        expect(s2.offset).toBe(s1.returned);
+        expect(s1.returned + s2.returned).toBe(100);
+        expect(s2.truncated).toBe(true);
+        expect(s2.note).toBeUndefined();
+        const allIds = [...s1.items.map(r => r.id), ...s2.items.map(r => r.id)];
+        expect(new Set(allIds).size).toBe(100);
+
+        // 100 rows with 520-char ASCII titles and full metadata also stay within 40,000 tokens.
+        const ascii520Records = radarrRecords.map((r, i) => ({
+            ...r,
+            sourceTitle: `${'A'.repeat(520)}_${i}`
+        }));
+        const asciiAdapter = new RadarrAdapter(
+            keyed(7878),
+            serving({ '/api/v3/history': { records: ascii520Records, totalRecords: 100 } })
+        );
+        const asciiPage = await callRegistered([asciiAdapter], { detail: 'full', limit: 100, offset: 0 });
+        expect(payloadBytes(asciiPage)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(asciiPage, 40_000);
+        const asciiStructured = asciiPage.structuredContent as typeof s1;
+        expect(asciiStructured.returned).toBe(asciiStructured.items.length);
+        expect(asciiStructured.returned).toBeLessThan(100);
+        expect(asciiStructured.truncated).toBe(true);
+        expect(asciiStructured.note).toContain(`offset ${asciiStructured.returned}`);
+    });
+
+    it('enforces the 40,000-token ceiling on worst-case 500-row pages across detail levels and stays monotonic in limit', async () => {
+        const makeSabAdapters = (titleFor: (idx: number) => string) =>
+            Array.from({ length: 5 }, (_, inst) =>
+                new SabnzbdAdapter(
+                    { ...sabConfig, name: `sab${inst + 1}` },
+                    answering({
+                        history: {
+                            slots: Array.from({ length: 100 }, (_, i) => {
+                                const idx = inst * 100 + i;
+                                return {
+                                    nzo_id: `SABnzbd_nzo_${inst}_${i}`,
+                                    name: titleFor(idx),
+                                    status: 'Completed',
+                                    completed: 1_788_000_000 + idx
+                                };
+                            })
+                        }
+                    })
+                )
+            );
+
+        const cjkAdapters = makeSabAdapters(idx => `${'映'.repeat(240)}_${idx}`);
+        const asciiAdapters = makeSabAdapters(idx => `${'R'.repeat(520)}_${idx}`);
+
+        for (const detail of ['minimal', 'standard', 'full'] as const) {
+            const cjk500 = await callRegistered(cjkAdapters, { detail, limit: 500, offset: 0 });
+            expect(payloadBytes(cjk500)).toBeLessThanOrEqual(160_000);
+            expectWithinBudget(cjk500, 40_000);
+            const cjkS = cjk500.structuredContent as {
+                items: unknown[];
+                total: number;
+                returned: number;
+                truncated: boolean;
+                note?: string;
+            };
+            expect(cjkS.total).toBe(500);
+            expect(cjkS.returned).toBe(cjkS.items.length);
+            expect(cjkS.returned).toBeGreaterThan(0);
+            expect(cjkS.returned).toBeLessThan(500);
+            expect(cjkS.truncated).toBe(true);
+            expect(cjkS.note).toContain(`offset ${cjkS.returned}`);
+
+            const ascii500 = await callRegistered(asciiAdapters, { detail, limit: 500, offset: 0 });
+            expect(payloadBytes(ascii500)).toBeLessThanOrEqual(160_000);
+            expectWithinBudget(ascii500, 40_000);
+            const asciiS = ascii500.structuredContent as typeof cjkS;
+            expect(asciiS.total).toBe(500);
+            expect(asciiS.returned).toBe(asciiS.items.length);
+            expect(asciiS.returned).toBeGreaterThan(0);
+            expect(asciiS.returned).toBeLessThan(500);
+            expect(asciiS.truncated).toBe(true);
+            expect(asciiS.note).toContain(`offset ${asciiS.returned}`);
+        }
+
+        // Monotonicity: raising limit from 100 to 500 on the same dataset never returns fewer rows.
+        const cjk100 = await callRegistered(cjkAdapters, { detail: 'full', limit: 100, offset: 0 });
+        const cjk500 = await callRegistered(cjkAdapters, { detail: 'full', limit: 500, offset: 0 });
+        expect((cjk500.structuredContent as { returned: number }).returned).toBeGreaterThanOrEqual(
+            (cjk100.structuredContent as { returned: number }).returned
+        );
+
+        // Non-zero offset computes continuation offset as `offset + returned`.
+        const offsetPage = await callRegistered(cjkAdapters, { detail: 'full', limit: 100, offset: 20 });
+        expectWithinBudget(offsetPage, 40_000);
+        const offsetS = offsetPage.structuredContent as {
+            offset: number;
+            returned: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(offsetS.offset).toBe(20);
+        expect(offsetS.returned).toBeLessThan(100);
+        expect(offsetS.truncated).toBe(true);
+        expect(offsetS.note).toContain(`offset ${20 + offsetS.returned}`);
+    });
+
+    it('keeps failure diagnostics when dropping trailing rows leaves headroom and avoids claiming diagnostics were omitted', async () => {
+        // 1 failed row (newest) + 99 completed long-title rows: dropping trailing rows brings the
+        // baseline below 159 KB with enough headroom to retain the failed row's reason and downloadLog.
+        const slots = Array.from({ length: 100 }, (_, i) => {
+            if (i === 99) {
+                return {
+                    nzo_id: 'SABnzbd_nzo_newest_fail',
+                    name: 'Short.Failed.Release',
+                    status: 'Failed',
+                    fail_message: 'Unpacking failed',
+                    completed: 1_788_001_000,
+                    stage_log: [{ name: 'Servers', actions: ['news1.example.test=250 MB'] }]
+                };
+            }
+            return {
+                nzo_id: `SABnzbd_nzo_long_${i}`,
+                name: `${'映'.repeat(600)}_${i}`,
+                status: 'Completed',
+                completed: 1_788_000_000 + i
+            };
+        });
+        const res = await callRegistered([new SabnzbdAdapter(sabConfig, answering({ history: { slots } }))], {
+            detail: 'full',
+            limit: 100,
+            offset: 0
+        });
+        expect(payloadBytes(res)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(res, 40_000);
+        const structured = res.structuredContent as {
+            items: Array<{ id: string; reason?: string; downloadLog?: string[] }>;
+            returned: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(structured.returned).toBeLessThan(100);
+        expect(structured.truncated).toBe(true);
+        expect(structured.items[0]?.id).toBe('SABnzbd_nzo_newest_fail');
+        expect(structured.items[0]?.reason).toContain('Unpacking failed');
+        expect(structured.items[0]?.downloadLog?.[0]).toContain('news1.example.test=250 MB');
+        expect(structured.note).toContain(`offset ${structured.returned}`);
+        expect(structured.note).not.toContain('failure details');
+    });
+
+    it('trims a single oversized row so pagination still advances within 40,000 tokens', async () => {
+        const makeStubAdapter = (items: Array<Record<string, unknown>>): ServiceAdapter =>
+            ({
+                id: 'radarr',
+                type: 'radarr',
+                testConnection: async () => ({ ok: true, service: 'radarr', latency_ms: 1 }),
+                getVersion: async () => '5.0.0',
+                readHistory: async () => ({ items, total: items.length })
+            }) as unknown as ServiceAdapter;
+
+        // Single row with a >160 KB fenced title containing `<` escapes and astral emoji.
+        const hugeFencedTitle = `<<untrusted:radarr.sourceTitle>>${'\\u003c😀'.repeat(15_000)}<</>>`;
+        const oneOversized = makeStubAdapter([
+            {
+                service: 'radarr',
+                id: '1',
+                at: '2026-08-01T10:00:00Z',
+                event: 'grabbed',
+                title: hugeFencedTitle
+            }
+        ]);
+        const singleRes = await callRegistered([oneOversized], { detail: 'full', limit: 50, offset: 0 });
+        expect(payloadBytes(singleRes)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(singleRes, 40_000);
+        const singleS = singleRes.structuredContent as {
+            items: Array<{ title: string }>;
+            returned: number;
+            total: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(singleS.returned).toBe(1);
+        expect(singleS.total).toBe(1);
+        expect(singleS.truncated).toBe(false);
+        expect(singleS.items[0]?.title.startsWith('<<untrusted:radarr.sourceTitle>>')).toBe(true);
+        expect(singleS.items[0]?.title.endsWith('…[truncated]<</>>')).toBe(true);
+        expect(singleS.items[0]?.title).not.toMatch(/\\(?:u0{0,2}3?)?…\[truncated\]<<\/>>$/);
+        expect(singleS.note).toContain('trimmed');
+
+        // Multi-row list where row 0's non-title fields alone exceed 160 KB falls back to minimal fields
+        // for row 0 and marks remaining rows as omitted with `offset 1`.
+        const hugeNonTitle = makeStubAdapter([
+            {
+                service: 'radarr',
+                id: '1',
+                at: '2026-08-01T10:00:00Z',
+                event: 'grabbed',
+                title: '<<untrusted:radarr.sourceTitle>>Oversized.Metadata.Row<</>>',
+                guid: 'g'.repeat(170_000)
+            },
+            {
+                service: 'radarr',
+                id: '2',
+                at: '2026-08-01T09:00:00Z',
+                event: 'grabbed',
+                title: '<<untrusted:radarr.sourceTitle>>Second.Row<</>>'
+            }
+        ]);
+        const multiRes = await callRegistered([hugeNonTitle], { detail: 'full', limit: 50, offset: 0 });
+        expect(payloadBytes(multiRes)).toBeLessThanOrEqual(160_000);
+        expectWithinBudget(multiRes, 40_000);
+        const multiS = multiRes.structuredContent as {
+            items: Array<{ id: string; title: string; guid?: string }>;
+            returned: number;
+            total: number;
+            truncated: boolean;
+            note?: string;
+        };
+        expect(multiS.returned).toBe(1);
+        expect(multiS.total).toBe(2);
+        expect(multiS.truncated).toBe(true);
+        expect(multiS.items[0]?.guid).toBeUndefined();
+        expect(multiS.note).toContain('offset 1');
     });
 });
