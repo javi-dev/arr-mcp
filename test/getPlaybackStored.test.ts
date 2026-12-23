@@ -64,6 +64,37 @@ describe('get_playback history with a play store', () => {
         expect(result.items).toHaveLength(1);
     });
 
+    it('returns one row for a deleted episode whose history row lost its title, not the stored one beside it', async () => {
+        const plays = PlayHistory.ephemeral();
+        const episode = (itemId: string, title: string, lastPlayed: string) => play(itemId, title, lastPlayed, { seriesTitle: 'A Show', season: 1, episode: 1 });
+        plays.record('jellyfin', user, [{ entry: episode('7', 'Pilot', '2026-01-01T00:00:00.000Z'), kind: 'episode' }]);
+        const result = await history(serverReturning([episode('', '', '2026-02-01T00:00:00.000Z')]), plays);
+        expect(result.items).toHaveLength(1);
+        expect(result.total).toBe(1);
+        // The title the server no longer has is the one the store kept.
+        expect(result.items[0]).toMatchObject({ itemId: '', title: 'Pilot', lastPlayed: '2026-02-01T00:00:00.000Z' });
+    });
+
+    it('gives each title-less row its own stored title, whatever rows surround it', async () => {
+        const plays = PlayHistory.ephemeral();
+        const episode = (n: number, itemId: string, title: string) =>
+            play(itemId, title, `2026-01-0${n}T00:00:00.000Z`, { seriesTitle: 'A Show', season: 1, episode: n });
+        plays.record('jellyfin', user, [
+            { entry: episode(1, '1', 'One'), kind: 'episode' },
+            { entry: episode(2, '2', 'Two'), kind: 'episode' }
+        ]);
+        const result = await history(
+            serverReturning([play('f', 'A Film', '2026-01-09T00:00:00.000Z'), episode(2, '', ''), play('', '', '2026-01-05T00:00:00.000Z'), episode(1, '', '')]),
+            plays
+        );
+        expect(result.items.map(i => [i.episode, i.title])).toEqual([
+            [undefined, 'A Film'],
+            [undefined, ''],
+            [2, 'Two'],
+            [1, 'One']
+        ]);
+    });
+
     it('returns what the server said when the store fails', async () => {
         const plays = PlayHistory.ephemeral();
         plays.close();

@@ -13,6 +13,86 @@
 ### Bug Fixes
 
 * **grab_release:** keep the magnet link, and any tracker passkey in it, out of the audit log by recording its SHA-256 instead
+## [2.11.0](https://github.com/bardesss/arr-mcp/compare/v2.10.0...v2.11.0) (2026-12-21)
+
+
+### Features
+
+* count every Plex user's plays when Tracearr is configured ([#795](https://github.com/bardesss/arr-mcp/issues/795)) ([5082bcb](https://github.com/bardesss/arr-mcp/commit/5082bcbcecb7bc9948529619457021bd1e45c935)), closes [#788](https://github.com/bardesss/arr-mcp/issues/788)
+
+
+### Bug Fixes
+
+* mark Cleanuparr's history total as an upper bound when a read stops early ([#792](https://github.com/bardesss/arr-mcp/issues/792)) ([4010a78](https://github.com/bardesss/arr-mcp/commit/4010a78933d0e96e062d7d5c4425f4b61720be69))
+
+## [2.10.0](https://github.com/bardesss/arr-mcp/compare/v2.9.0...v2.10.0) (2026-12-19)
+
+
+### Features
+
+* add a read-only Tracearr adapter ([#786](https://github.com/bardesss/arr-mcp/issues/786)) ([b82b2f0](https://github.com/bardesss/arr-mcp/commit/b82b2f009ada8acc09583c8b6df177b6f9bd0a20))
+* say what nobody in the household played ([#789](https://github.com/bardesss/arr-mcp/issues/789)) ([8389ebb](https://github.com/bardesss/arr-mcp/commit/8389ebb2503a6c53f42ef4210db86b9fbc53e48d))
+* show play method and transcode reasons in get_playback ([#784](https://github.com/bardesss/arr-mcp/issues/784)) ([373e998](https://github.com/bardesss/arr-mcp/commit/373e9989d28763338bba0f5e3d477d923bcf47e4))
+* show what transcoded and why in get_playback ([#787](https://github.com/bardesss/arr-mcp/issues/787)) ([3350b0d](https://github.com/bardesss/arr-mcp/commit/3350b0d63f3848dc1e2079b52eff5ac144ba97cf))
+
+
+### Bug Fixes
+
+* point to the page each service keeps its API key on ([#791](https://github.com/bardesss/arr-mcp/issues/791)) ([68b226d](https://github.com/bardesss/arr-mcp/commit/68b226d7df1704a8b3a6d06c3d3e8142833d8937))
+
+## [2.9.0](https://github.com/bardesss/arr-mcp/compare/v2.8.1...v2.9.0) (2026-12-15)
+
+
+### Features
+
+* find a Lidarr album by title with search_media kind album ([#772](https://github.com/bardesss/arr-mcp/issues/772)) ([a81c9a4](https://github.com/bardesss/arr-mcp/commit/a81c9a42fcdf62c3a885d5999c0e565daa280f28))
+
+
+### Bug Fixes
+
+* **config:** keep long lines whole when saving config.yaml ([#775](https://github.com/bardesss/arr-mcp/issues/775)) ([3a81689](https://github.com/bardesss/arr-mcp/commit/3a8168910ef017e3f023ab5fbd59cce8251434d3)), closes [#773](https://github.com/bardesss/arr-mcp/issues/773)
+* **core:** retry a rename Windows refuses for a moment ([#777](https://github.com/bardesss/arr-mcp/issues/777)) ([5f47312](https://github.com/bardesss/arr-mcp/commit/5f473124720df702c8a03b938c04281f5e75a5be)), closes [#774](https://github.com/bardesss/arr-mcp/issues/774)
+
+## [2.8.1](https://github.com/bardesss/arr-mcp/compare/v2.8.0...v2.8.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **playback:** fold a title-less play row onto the row the item had ([#760](https://github.com/bardesss/arr-mcp/issues/760)) ([22e894b](https://github.com/bardesss/arr-mcp/commit/22e894bc034b795f1dee2a9bc5570c8165ae69f8)), closes [#749](https://github.com/bardesss/arr-mcp/issues/749)
+* **playback:** fold the rows a store kept twice for one play ([#763](https://github.com/bardesss/arr-mcp/issues/763)) ([7e13b4d](https://github.com/bardesss/arr-mcp/commit/7e13b4d898eb0919d6f9da21439ba3f10e497327)), closes [#761](https://github.com/bardesss/arr-mcp/issues/761)
+
+## [2.8.0](https://github.com/bardesss/arr-mcp/compare/v2.7.4...v2.8.0) (2026-12-07)
+
+
+### Features
+
+* **plex:** expose the user's own userRating ([#754](https://github.com/bardesss/arr-mcp/issues/754)) ([a55e2d9](https://github.com/bardesss/arr-mcp/commit/a55e2d9a87ec96bbf3d7c65683f29833671801be))
+
+
+### Bug Fixes
+
+* **ui:** say why an add was refused, in the dialog it is about ([#759](https://github.com/bardesss/arr-mcp/issues/759)) ([d860cd0](https://github.com/bardesss/arr-mcp/commit/d860cd0b14c10a4043b894f6a1ad86e5d674d116))
+
+## [2.7.4](https://github.com/bardesss/arr-mcp/compare/v2.7.3...v2.7.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **tools:** bound the ids inclusively so a bridge cannot break the tool list ([#751](https://github.com/bardesss/arr-mcp/issues/751)) ([615a932](https://github.com/bardesss/arr-mcp/commit/615a93263e7970224d1287d913c5f88232dd6b0b))
+
+## [2.7.3](https://github.com/bardesss/arr-mcp/compare/v2.7.2...v2.7.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **playback:** fold a deleted Plex episode whose history row lost its title ([#744](https://github.com/bardesss/arr-mcp/issues/744)) ([b63c530](https://github.com/bardesss/arr-mcp/commit/b63c530249f9b8fe294b3f6fb964e2a756a5d92f))
+
+## [2.7.2](https://github.com/bardesss/arr-mcp/compare/v2.7.1...v2.7.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **tools:** import a mapped file the *arr cannot judge ([#745](https://github.com/bardesss/arr-mcp/issues/745)) ([0b3d2d8](https://github.com/bardesss/arr-mcp/commit/0b3d2d8c6b08544c4731e43a23fc3413cc5342b0))
 
 ## [2.7.1](https://github.com/bardesss/arr-mcp/compare/v2.7.0...v2.7.1) (2026-12-01)
 

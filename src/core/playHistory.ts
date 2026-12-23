@@ -48,6 +48,9 @@ export function recordIds({ tmdb, tvdb, imdb }: { tmdb?: number | undefined; tvd
     return Object.keys(ids).length === 0 ? undefined : ids;
 }
 
+/** A play as `record` left it: its key, the record as handed over (`seen`), and that record after any merge. */
+type StoredPlay = { key: string; seen: PlayRecord; record: PlayRecord };
+
 /** A play a webhook reported, with the id of the user it is kept under. */
 export type WebhookPlay = { userId: string; record: PlayRecord };
 
@@ -93,7 +96,7 @@ export type PlaySummary = {
  * A row with no item id is a Plex history row for a deleted item, which keeps
  * only its titles. Keyed on those, so two of them do not overwrite each other.
  */
-export const playKey = (e: PlaybackEntry): string =>
+const playKey = (e: PlaybackEntry): string =>
     e.itemId !== '' ? e.itemId : `title:${e.seriesTitle ?? ''}|${e.title}|${e.season ?? ''}|${e.episode ?? ''}`;
 
 /**
@@ -102,9 +105,24 @@ export const playKey = (e: PlaybackEntry): string =>
  * matches on title and a year either side, so a remake with the same title
  * stays apart; with no year it does not match at all. An episode matches on
  * series title, title, season and episode.
+ *
+ * A Plex history row for a deleted episode can lose its title and keep its
+ * numbering, so where either side has no title the match is on series title,
+ * season and episode alone, and only with both numbers: without them it could
+ * be any episode of the series. A stored row with no title was keyed on that
+ * numbering in the first place, so a later sighting that has a title joins it
+ * rather than starting a second row.
+ *
+ * Each of those is a SELECT of its own. The sighting with no title gates its
+ * arm on `@title = ''`, which SQLite reads as constant false for a titled one
+ * and skips; the titled sighting gates its arm the other way and seeks
+ * `title = ''` on `plays_title`. Written instead as an `OR` inside either
+ * `WHERE`, it costs that seek: recording 8,000 titled rows into an empty store
+ * went from 0.3 s to 9.9 s.
  */
 const TWIN_SQL = `
-SELECT item_key, record FROM plays
+SELECT item_key, record FROM (
+SELECT item_key, record, last_played FROM plays
 WHERE server = @server AND user_id = @user AND item_key <> @key
   AND CASE WHEN @wantTitleKey = 1
         -- A row folded from a deletion keeps its old item id as key, but its
@@ -119,6 +137,29 @@ WHERE server = @server AND user_id = @user AND item_key <> @key
          AND json_extract(record, '$.entry.season') IS @season
          AND json_extract(record, '$.entry.episode') IS @episode)
   )
+UNION ALL
+SELECT item_key, record, last_played FROM plays
+WHERE @kind = 'episode' AND @title = '' AND @season IS NOT NULL AND @episode IS NOT NULL
+  AND server = @server AND user_id = @user AND item_key <> @key
+  AND CASE WHEN @wantTitleKey = 1
+        THEN item_key LIKE 'title:%' OR json_extract(record, '$.entry.itemId') = ''
+        ELSE item_key NOT LIKE 'title:%'
+      END
+  AND kind = 'episode' AND series_title = @seriesTitle
+  AND json_extract(record, '$.entry.season') IS @season
+  AND json_extract(record, '$.entry.episode') IS @episode
+UNION ALL
+SELECT item_key, record, last_played FROM plays
+WHERE @kind = 'episode' AND @title <> '' AND @season IS NOT NULL AND @episode IS NOT NULL
+  AND server = @server AND user_id = @user AND title = '' AND item_key <> @key
+  AND CASE WHEN @wantTitleKey = 1
+        THEN item_key LIKE 'title:%' OR json_extract(record, '$.entry.itemId') = ''
+        ELSE item_key NOT LIKE 'title:%'
+      END
+  AND kind = 'episode' AND series_title = @seriesTitle
+  AND json_extract(record, '$.entry.season') IS @season
+  AND json_extract(record, '$.entry.episode') IS @episode
+)
 ORDER BY last_played IS NULL, last_played DESC
 LIMIT 1`;
 
@@ -143,12 +184,62 @@ function merge(stored: PlayRecord, seen: PlayRecord): PlayRecord {
     }
     const { removedFromLibrary: _gone, ...entry } = seen.entry;
     return {
-        entry: dated(entry),
+        entry: dated(entry.title === '' && stored.entry.title !== '' ? { ...entry, title: stored.entry.title } : entry),
         kind: seen.kind,
         ...((seen.year ?? stored.year) === undefined ? {} : { year: seen.year ?? stored.year }),
         ...((seen.ids ?? stored.ids) === undefined ? {} : { ids: seen.ids ?? stored.ids })
     };
 }
+
+/**
+ * Two stored rows for one play, folded into the one to keep. The kept row is
+ * the server's own word on the item, so its entry stands, and the row being
+ * dropped only fills in what the kept one lacks: a title it never had, a year,
+ * ids, or a newer date.
+ */
+function fold(keep: PlayRecord, drop: PlayRecord): PlayRecord {
+    const lastPlayed = newest(keep.entry.lastPlayed, drop.entry.lastPlayed);
+    return {
+        entry: {
+            ...keep.entry,
+            ...(keep.entry.title === '' && drop.entry.title !== '' ? { title: drop.entry.title } : {}),
+            ...(lastPlayed === undefined ? {} : { lastPlayed })
+        },
+        kind: keep.kind,
+        ...((keep.year ?? drop.year) === undefined ? {} : { year: keep.year ?? drop.year }),
+        ...((keep.ids ?? drop.ids) === undefined ? {} : { ids: keep.ids ?? drop.ids })
+    };
+}
+
+/**
+ * Pairs a version before these folds left behind: a title-less sighting's own
+ * row beside the row the episode had while it existed. Neither match rule
+ * reaches that pair once every sighting carries a title and an item id, so
+ * opening a store asks whether any are there, in the same spirit as the
+ * `CREATE TABLE IF NOT EXISTS` above, with no version to record: a store with
+ * none pays one query (10 ms over 8,000 rows), and one with 500 leftovers pays
+ * 1.6 s, once.
+ *
+ * Episodes only, and only a row with no title at all, keyed on its numbering.
+ * A film with no year is kept apart on purpose: a title alone cannot tell a
+ * remake from its original, and a sweep is no better placed to guess than a
+ * sighting is.
+ */
+const STALE_PAIRS_SQL = `
+SELECT stale.server AS server, stale.user_id AS userId,
+       stale.item_key AS staleKey, stale.record AS staleRecord,
+       kept.item_key AS keptKey, kept.record AS keptRecord
+FROM plays stale
+JOIN plays kept
+  ON kept.server = stale.server AND kept.user_id = stale.user_id
+ AND kept.item_key <> stale.item_key AND kept.item_key NOT LIKE 'title:%'
+ AND kept.kind = 'episode' AND kept.series_title = stale.series_title
+ AND json_extract(kept.record, '$.entry.season') IS json_extract(stale.record, '$.entry.season')
+ AND json_extract(kept.record, '$.entry.episode') IS json_extract(stale.record, '$.entry.episode')
+WHERE stale.item_key LIKE 'title:%' AND stale.title = '' AND stale.kind = 'episode'
+  AND json_extract(stale.record, '$.entry.season') IS NOT NULL
+  AND json_extract(stale.record, '$.entry.episode') IS NOT NULL
+ORDER BY kept.last_played IS NULL, kept.last_played DESC`;
 
 export class PlayHistory {
     readonly #db: Db;
@@ -168,7 +259,7 @@ export class PlayHistory {
         );
         // Undated rows last: `NULLS LAST` reads the same in every SQLite this ships with.
         this.#read = db.prepare(
-            'SELECT record FROM plays WHERE server = ? AND user_id = ? ORDER BY last_played IS NULL, last_played DESC'
+            'SELECT item_key, record FROM plays WHERE server = ? AND user_id = ? ORDER BY last_played IS NULL, last_played DESC'
         );
         this.#twin = db.prepare(TWIN_SQL);
         this.#delete = db.prepare('DELETE FROM plays WHERE server = ? AND user_id = ? AND item_key = ?');
@@ -178,10 +269,12 @@ export class PlayHistory {
         const db = new Database(join(configDir, PLAYS_FILENAME));
         db.pragma('journal_mode = WAL');
         db.exec(SCHEMA);
-        return new PlayHistory(db);
+        const store = new PlayHistory(db);
+        store.#collapseStalePairs();
+        return store;
     }
 
-    /** In memory, for tests and for an app built without a store. */
+    /** In memory, for tests and for an app built without a store: it starts empty, so it has no pair to collapse. */
     static ephemeral(): PlayHistory {
         const db = new Database(':memory:');
         db.exec(SCHEMA);
@@ -194,15 +287,27 @@ export class PlayHistory {
      * user first, in the same transaction, for a full history read that
      * stands in for everything stored.
      */
-    record(server: string, user: Pick<ServiceUser, 'id'>, plays: readonly PlayRecord[], opts: { replace?: boolean } = {}): void {
+    record(server: string, user: Pick<ServiceUser, 'id'>, plays: readonly PlayRecord[], opts: { replace?: boolean } = {}): StoredPlay[] {
+        const stored: StoredPlay[] = [];
         this.#db.transaction(() => {
             if (opts.replace === true) this.#db.prepare('DELETE FROM plays WHERE server = ? AND user_id = ?').run(server, user.id);
             for (const seen of plays) {
                 let key = playKey(seen.entry);
+                let sighting = seen;
                 let row = this.#select.get(server, user.id, key) as { item_key: string; record: string } | undefined;
-                if (row === undefined) {
+                // A sighting with no title is keyed on its numbering alone, so
+                // a store already holding such a row beside the one the item
+                // had keeps the play twice: the twin lookup runs on a key that
+                // matched too, or that pair never collapses.
+                if (row === undefined || seen.entry.title === '') {
                     const twin = this.#findTwin(server, user.id, key, seen);
                     if (twin !== undefined) {
+                        if (row !== undefined) {
+                            // Fold the row the key matched into the sighting
+                            // and drop it: the twin is the row to keep.
+                            sighting = merge(JSON.parse(row.record) as PlayRecord, sighting);
+                            this.#delete.run(server, user.id, key);
+                        }
                         // The item id is the better key while it lasts: keep
                         // the row under it, or move a title row onto it.
                         if (seen.entry.itemId === '') key = twin.item_key;
@@ -210,24 +315,12 @@ export class PlayHistory {
                         row = twin;
                     }
                 }
-                const next = row === undefined ? seen : merge(JSON.parse(row.record) as PlayRecord, seen);
-                this.#upsert.run(
-                    server,
-                    user.id,
-                    key,
-                    next.entry.user,
-                    next.kind,
-                    next.entry.title,
-                    next.entry.seriesTitle ?? null,
-                    next.year ?? null,
-                    next.ids?.tmdb ?? null,
-                    next.ids?.tvdb ?? null,
-                    next.ids?.imdb ?? null,
-                    next.entry.lastPlayed ?? null,
-                    JSON.stringify(next)
-                );
+                const next = row === undefined ? sighting : merge(JSON.parse(row.record) as PlayRecord, sighting);
+                this.#write(server, user.id, key, next);
+                stored.push({ key, seen, record: next });
             }
         })();
+        return stored;
     }
 
     #findTwin(server: string, userId: string, key: string, seen: PlayRecord): { item_key: string; record: string } | undefined {
@@ -247,6 +340,48 @@ export class PlayHistory {
         }) as { item_key: string; record: string } | undefined;
     }
 
+    #write(server: string, userId: string, key: string, record: PlayRecord): void {
+        this.#upsert.run(
+            server,
+            userId,
+            key,
+            record.entry.user,
+            record.kind,
+            record.entry.title,
+            record.entry.seriesTitle ?? null,
+            record.year ?? null,
+            record.ids?.tmdb ?? null,
+            record.ids?.tvdb ?? null,
+            record.ids?.imdb ?? null,
+            record.entry.lastPlayed ?? null,
+            JSON.stringify(record)
+        );
+    }
+
+    /** Folds what `STALE_PAIRS_SQL` finds, one fold per leftover row. */
+    #collapseStalePairs(): void {
+        const pairs = this.#db.prepare(STALE_PAIRS_SQL).all() as {
+            server: string;
+            userId: string;
+            staleKey: string;
+            staleRecord: string;
+            keptKey: string;
+            keptRecord: string;
+        }[];
+        if (pairs.length === 0) return;
+        const done = new Set<string>();
+        this.#db.transaction(() => {
+            for (const pair of pairs) {
+                const id = JSON.stringify([pair.server, pair.userId, pair.staleKey]);
+                if (done.has(id)) continue;
+                done.add(id);
+                const next = fold(JSON.parse(pair.keptRecord) as PlayRecord, JSON.parse(pair.staleRecord) as PlayRecord);
+                this.#write(pair.server, pair.userId, pair.keptKey, next);
+                this.#delete.run(pair.server, pair.userId, pair.staleKey);
+            }
+        })();
+    }
+
     /** Whether this server and user still need their one full history read. */
     needsBackfill(server: string, userId: string): boolean {
         return this.#db.prepare('SELECT 1 FROM backfills WHERE server = ? AND user_id = ?').get(server, userId) === undefined;
@@ -257,8 +392,10 @@ export class PlayHistory {
     }
 
     /** Newest first, undated last. */
-    read(server: string, userId: string): PlayRecord[] {
-        return (this.#read.all(server, userId) as { record: string }[]).map(row => JSON.parse(row.record) as PlayRecord);
+    read(server: string, userId: string, opts: { except?: ReadonlySet<string> } = {}): PlayRecord[] {
+        return (this.#read.all(server, userId) as { item_key: string; record: string }[])
+            .filter(row => opts.except?.has(row.item_key) !== true)
+            .map(row => JSON.parse(row.record) as PlayRecord);
     }
 
     /** When the hourly sync last finished for a server, so the UI can say it runs. */
@@ -349,8 +486,9 @@ export function playsFrom(
         if (entry.seriesTitle !== undefined) return { entry, kind: 'episode', ...matchOf(series.get(titleKey(entry.seriesTitle))) };
         // A deleted film has no library row; the history row's own release
         // year is then all it can be matched on. A deleted row with neither a
-        // series nor a release year does not say it was a film: Plex sets the
-        // year on films only, so this is likely an episode that lost its series.
+        // series nor a release year cannot be matched as either. On a Plex
+        // 1.43.5 server every such row was a film that kept only its title and
+        // type, but with no year nothing could match it as one.
         const match = matchOf(films.get(entry.itemId));
         const year = match.year ?? releaseYear;
         if (entry.itemId === '' && year === undefined) return { entry, kind: 'unknown' };

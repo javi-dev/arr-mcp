@@ -3,6 +3,7 @@ import type { CleanuparrRule, RuleAction, TorrentFacts, UnmatchedReason } from '
 import type { EpisodeRecord, ItemLocks, MovieRecord } from '../core/episodeMismatch.ts';
 import type { Display } from '../core/display.ts';
 import type { IndexInput, LibraryKind } from '../core/resolver.ts';
+import type { SearchKind } from '../tools/mediaKind.ts';
 import { ServiceError, type ServiceErrorKind } from '../core/errors.ts';
 import { assertVersionSupported } from './versions.ts';
 
@@ -832,7 +833,7 @@ export type AutomationOverview = {
     service: string;
     /** Enabled jobs first, cut to `want`; `total` counts every job. */
     jobs: Window<AutomationJob>;
-    /** Counted over every job, not only the ones `jobs` returns. */
+    /** Enabled jobs only, counted before `jobs` is cut to `want`. */
     enabled: { count: number; lastRunFailed: number };
     requests?: { today: number; thisWeek: number; thisMonth: number; total: number };
 };
@@ -1342,6 +1343,21 @@ export interface CalendarCapable {
 export const hasCalendar = (a: ServiceAdapter): a is ServiceAdapter & CalendarCapable =>
     typeof (a as Partial<CalendarCapable>).getCalendar === 'function';
 
+/**
+ * How a running session is being delivered. The codecs are those of the file
+ * and of the tracks in use; `transcode` is only what the server changed, so a
+ * track it passes through untouched is absent there. `reasons` are the
+ * server's own names, such as `VideoCodecNotSupported`.
+ */
+export type PlaybackStream = {
+    method: 'direct_play' | 'direct_stream' | 'transcode';
+    container?: string;
+    videoCodec?: string;
+    audioCodec?: string;
+    subtitleCodec?: string;
+    transcode?: { container?: string; videoCodec?: string; audioCodec?: string; reasons?: string[] };
+};
+
 export type PlaybackEntry = {
     service: string;
     kind: 'now_playing' | 'resume' | 'next_up' | 'watched' | 'partially_watched';
@@ -1369,6 +1385,8 @@ export type PlaybackEntry = {
     percentComplete?: number;
     lastPlayed?: string;
     device?: string;
+    /** Only on `now_playing` rows, and only where the server names a play method. */
+    stream?: PlaybackStream;
     /**
      * A film history row's release year, for the play-history store only:
      * Plex keeps it on a row whose item is deleted, when nothing else is left
@@ -1510,6 +1528,8 @@ export type MediaDetails = {
     ids: { tmdb?: number; tvdb?: number; imdb?: string; mbid?: string };
     /** Flattened from each service's nested shape to `source → value`. */
     ratings?: Record<string, number>;
+    /** Plex only: the signed-in user's own rating, 0 to 10. */
+    userRating?: number;
     episodes?: EpisodeSummary[];
     episodeCount?: number;
     episodesTruncated?: boolean;
@@ -1564,8 +1584,8 @@ export type SearchSource = 'library' | 'discover' | 'indexers';
 export type SearchHit = {
     service: string;
     source: SearchSource;
-    /** `artist` is Lidarr's, and it appears for `source: 'library'` only. */
-    kind: 'movie' | 'series' | 'item' | 'release' | 'artist' | 'book';
+    /** `artist` and `album` are Lidarr's. */
+    kind: 'movie' | 'series' | 'item' | 'release' | 'artist' | 'album' | 'book';
     id: string;
     title: string;
     year?: number;
@@ -1581,6 +1601,11 @@ export type SearchHit = {
     ratings?: Record<string, number>;
     hasFile?: boolean;
     monitored?: boolean;
+    /** An album only: the artist it is under, by name (fenced) and by Lidarr id (set only for an artist already in the library). */
+    artist?: string;
+    artistId?: string;
+    /** An album only: Lidarr's type, such as Album, EP or Single. */
+    albumType?: string;
     indexer?: string;
     sizeBytes?: number;
     seeders?: number;
@@ -1590,8 +1615,12 @@ export type SearchHit = {
 };
 
 export interface SearchCapable {
-    /** Returns [] for a source this service cannot serve, rather than throwing. */
-    search(query: string, source: SearchSource): Promise<SearchHit[]>;
+    /**
+     * Returns [] for a source this service cannot serve, rather than throwing.
+     * `kind` is the caller's narrowing, for a service that holds more than one
+     * thing to search: Lidarr answers `album` with albums and anything else with artists.
+     */
+    search(query: string, source: SearchSource, kind?: SearchKind): Promise<SearchHit[]>;
 }
 
 export const hasSearch = (a: ServiceAdapter): a is ServiceAdapter & SearchCapable =>
@@ -1773,6 +1802,8 @@ export type ImportCandidate = {
     rejections: string[];
     /** Placed by a caller's mapping and re-judged by the service, not its own match. */
     mapped?: true;
+    /** Mapped, and the service could not judge it at all: the import stands on the mapping alone. */
+    unjudged?: true;
 };
 
 /** What a person says one file in a download is. `path` is as the preview
