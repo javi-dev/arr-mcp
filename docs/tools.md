@@ -4183,6 +4183,24 @@ cleans up with it. An update needs `destructive`, since these settings decide
 which files and jobs SABnzbd deletes, and each value is read back after it is
 written.
 
+**History retention.** Check both fields with `get_client_settings` before
+changing `history_retention_option`. The policy applies to completed jobs
+in SABnzbd's history.
+
+| `history_retention_option` | What happens to completed jobs |
+| --- | --- |
+| `all` | Keep all history entries. |
+| `all-archive` or `all-delete` | Archive or delete all entries. |
+| `number-archive` or `number-delete` | Keep the most recent N jobs and archive or delete older entries. |
+| `days-archive` or `days-delete` | Archive or delete entries older than N days. |
+
+For N, pass `history_retention_number` as an integer from 1 to 36,500.
+The three `all` options need no number. If you omit either field,
+`update_client_settings` uses its current value. A job or day limit needs
+a positive number, so supply one if SABnzbd has none. Switching from
+`number-archive` to `days-archive` with a stored value of 30 changes the
+limit from 30 jobs to 30 days unless you also change the number.
+
 **Unverified live** (SABnzbd): reading `misc` settings (`pre_check` included) and `section=servers`, and writing `misc` settings (`mode=server_stats` is covered by a recorded fixture).
 
 ## Prompts and resources
