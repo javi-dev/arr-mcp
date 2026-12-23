@@ -55,7 +55,7 @@ export function createTracearrCapture() {
 
     // Transcode totals group films by title and year, and episodes by show title.
     const historyTitle = mapper(n => `Title ${n}`);
-    const historyYear = mapper(n => 2021 - n);
+    const yearAlias = mapper(n => 2021 - n);
     const history = (body: unknown) => {
         const all = rows(body);
         const kept = [...all.filter(r => r.is_transcode === true).slice(0, 5), ...all.filter(r => r.is_transcode !== true).slice(0, 5)];
@@ -66,7 +66,7 @@ export function createTracearrCapture() {
                 media_type: r.media_type,
                 media_title: historyTitle(r.media_title),
                 show_title: historyTitle(r.show_title),
-                year: historyYear(r.year),
+                year: yearAlias(r.year),
                 started_at: new Date(Date.UTC(2026, 0, 28 - i)).toISOString(),
                 ...Object.fromEntries(keep.map(k => [k, r[k]])),
                 user: isRow(r.user) ? {
@@ -102,7 +102,7 @@ export function createTracearrCapture() {
             media_id: media(r.media_id),
             media_type: r.media_type,
             title: titleOf(r, ''),
-            year: r.year == null ? r.year : 2020,
+            year: yearAlias(r.year),
             imdb_id: imdb(r.imdb_id),
             tmdb_id: tmdb(r.tmdb_id),
             tvdb_id: tvdb(r.tvdb_id),

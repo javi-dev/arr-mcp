@@ -87,3 +87,15 @@ it('preserves the history groups used by transcode totals without leaking titles
     expect(shows[0]!.show_title).not.toEqual(shows[2]!.show_title);
     expect(JSON.stringify(data)).not.toContain('Canary');
 });
+
+it('keeps same-title remakes distinct in watched media and consistent with history', () => {
+    const capture = createTracearrCapture();
+    const years = [1990, 2020, null, 1990];
+    const watched = capture.played({ data: years.map(year => ({ media_type: 'movie', title: 'CanaryMovie', year })) }).data;
+    const history = capture.history({ data: years.toReversed().map(year => ({ media_type: 'movie', media_title: 'CanaryMovie', year })) }).data;
+    expect(new Set(watched.map(row => row.title)).size).toBe(1);
+    expect(watched[0]!.year).not.toEqual(watched[1]!.year);
+    expect(watched[2]!.year).toBeNull();
+    expect(watched[3]!.year).toEqual(watched[0]!.year);
+    expect(watched.map(row => row.year)).toEqual(history.map(row => row.year).reverse());
+});
