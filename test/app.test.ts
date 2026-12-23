@@ -691,6 +691,9 @@ describe('the advertised tool surface', () => {
         const destructive = tools.filter(t => t.annotations?.destructiveHint === true).map(t => t.name);
         expect(destructive.sort()).toEqual(DESTRUCTIVE);
 
+        const safe = tools.filter(t => t.annotations?.destructiveHint === false).map(t => t.name);
+        expect(safe.sort()).toEqual(WRITES.filter(name => !DESTRUCTIVE.includes(name)));
+
         // Meaningful only when readOnlyHint is false, so a read tool must not
         // claim it either way: the spec leaves it undefined there.
         const reads = tools.filter(t => t.annotations?.readOnlyHint === true);
