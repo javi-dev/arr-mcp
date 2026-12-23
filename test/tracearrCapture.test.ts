@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
+import { createTitleScrubber } from '../scripts/lib/titleCapture.ts';
 import { createTracearrCapture } from '../scripts/lib/tracearrCapture.ts';
 
 it('keeps the recorded Tracearr links stable across a capture', () => {
     const capture = createTracearrCapture();
-    for (const endpoint of ['servers', 'users', 'history'] as const) {
+    for (const endpoint of ['servers', 'users'] as const) {
         const recorded: unknown = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'tracearr', endpoint + '.json'), 'utf8'));
         expect(capture[endpoint](recorded)).toEqual(recorded);
     }
@@ -58,4 +59,31 @@ it('separates show id sources and keeps absent fields empty', () => {
     expect(tmdb!.show_title).not.toBe(tvdb!.show_title);
     expect(tmdb).toEqual(repeat);
     expect(tmdb).toMatchObject({ show_media_id: null, season_number: null, episode_number: null });
+});
+
+it('keeps history stable through the full title scrub and recapture', () => {
+    const recorded: unknown = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'tracearr', 'history.json'), 'utf8'));
+    const body = createTracearrCapture().history(recorded);
+    const scrubber = createTitleScrubber();
+    const [written] = scrubber.scrubBatch([{ service: 'tracearr', endpoint: 'history', body }]);
+    expect(written).toEqual(body);
+    expect(scrubber.buildObservedTitleDenylist()).toEqual([]);
+    expect(createTracearrCapture().history(written)).toEqual(written);
+});
+
+it('preserves the history groups used by transcode totals without leaking titles', () => {
+    const film = { media_type: 'movie', media_title: 'CanaryMovie', year: 1990 };
+    const episode = { media_type: 'episode', media_title: 'CanaryEpisode', show_title: 'CanarySeries' };
+    const { data } = createTracearrCapture().history({ data: [
+        film, film, { ...film, year: 2020 }, episode, { ...episode, show_title: 'CanarySeriesTwo' }, { ...episode, is_transcode: true }
+    ] });
+    const films = data.filter(r => r.media_type === 'movie');
+    const shows = data.filter(r => r.media_type === 'episode');
+    expect(films).toHaveLength(3);
+    expect(new Set(films.map(r => r.media_title)).size).toBe(1);
+    expect(films[0]!.year).toEqual(films[1]!.year);
+    expect(films[0]!.year).not.toEqual(films[2]!.year);
+    expect(shows[0]!.show_title).toEqual(shows[1]!.show_title);
+    expect(shows[0]!.show_title).not.toEqual(shows[2]!.show_title);
+    expect(JSON.stringify(data)).not.toContain('Canary');
 });

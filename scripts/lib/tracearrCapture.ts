@@ -53,16 +53,20 @@ export function createTracearrCapture() {
         meta: { nextCursor: null }
     });
 
+    // Transcode totals group films by title and year, and episodes by show title.
+    const historyTitle = mapper(n => `Title ${n}`);
+    const historyYear = mapper(n => 2021 - n);
     const history = (body: unknown) => {
         const all = rows(body);
         const kept = [...all.filter(r => r.is_transcode === true).slice(0, 5), ...all.filter(r => r.is_transcode !== true).slice(0, 5)];
-        const keep = ['media_type', 'is_transcode', 'video_decision', 'audio_decision', 'source_video_codec', 'source_audio_codec', 'resolution', 'product', 'transcode_info', 'subtitle_info'];
+        const keep = ['is_transcode', 'video_decision', 'audio_decision', 'source_video_codec', 'source_audio_codec', 'resolution', 'product', 'transcode_info', 'subtitle_info'];
         return {
             data: kept.map((r, i) => ({
                 server_id: server(r.server_id),
-                media_title: `Title ${i + 1}`,
-                show_title: r.media_type === 'episode' ? 'Some Show' : null,
-                year: 2020,
+                media_type: r.media_type,
+                media_title: historyTitle(r.media_title),
+                show_title: historyTitle(r.show_title),
+                year: historyYear(r.year),
                 started_at: new Date(Date.UTC(2026, 0, 28 - i)).toISOString(),
                 ...Object.fromEntries(keep.map(k => [k, r[k]])),
                 user: isRow(r.user) ? {
