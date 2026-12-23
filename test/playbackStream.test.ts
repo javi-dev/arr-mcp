@@ -100,6 +100,19 @@ describe('what a Jellyfin session is streaming', () => {
         expect(entry?.stream?.transcode).not.toHaveProperty('audioCodec');
     });
 
+    it.each([
+        { IsVideoDirect: false, IsAudioDirect: true },
+        { IsVideoDirect: true, IsAudioDirect: false }
+    ])('reports a transcode while the player still reports DirectStream with %o', async flags => {
+        const entry = await playing(session({ PlayState: { PlayMethod: 'DirectStream' }, TranscodingInfo: flags }));
+        expect(entry?.stream?.method).toBe('transcode');
+    });
+
+    it('keeps DirectStream when the server omits track decisions', async () => {
+        const entry = await playing(session({ PlayState: { PlayMethod: 'DirectStream' }, TranscodingInfo: { Container: 'ts' } }));
+        expect(entry?.stream?.method).toBe('direct_stream');
+    });
+
     it('calls it a direct stream when only the container is being changed', async () => {
         const entry = await playing(session({ TranscodingInfo: { Container: 'ts', IsVideoDirect: true, IsAudioDirect: true, TranscodeReasons: ['ContainerNotSupported'] } }));
         expect(entry?.stream).toMatchObject({ method: 'direct_stream', transcode: { container: 'ts', reasons: ['ContainerNotSupported'] } });

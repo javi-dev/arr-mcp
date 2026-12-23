@@ -140,7 +140,10 @@ function streamOf(session: RawSession): PlaybackStream | undefined {
     if (reported === undefined) return undefined;
     const info = session.TranscodingInfo ?? undefined;
     const remuxed = info?.IsVideoDirect === true && info.IsAudioDirect === true;
-    const method = reported !== 'direct_play' || info === undefined ? reported : remuxed ? 'direct_stream' : 'transcode';
+    const encoding = info?.IsVideoDirect === false || info?.IsAudioDirect === false;
+    let method = reported;
+    if (encoding) method = 'transcode';
+    else if (reported === 'direct_play' && info !== undefined) method = remuxed ? 'direct_stream' : 'transcode';
 
     const tracks = session.NowPlayingItem?.MediaStreams ?? [];
     const codecAt = (type: string, index: number | null | undefined) =>
