@@ -122,6 +122,7 @@ What `kind` means, and which services hold it. A `kind` field offers only the ki
 | `movie` | Radarr |
 | `series` | Sonarr, Whisparr |
 | `artist` | Lidarr |
+| `album` | Lidarr |
 | `book` | Shelfmark, Grimmory |
 <!-- tool-map:end -->
 
@@ -263,15 +264,15 @@ does have**, so an answer is never mistaken for one where it had been honoured.
 
 Every tool's name, description and schemas sit in the client's context from the
 moment it connects, before anyone has asked anything. One server in front of
-twenty-three services could spend that budget carelessly, so the bill is measured
+twenty-four services could spend that budget carelessly, so the bill is measured
 (`node scripts/measure-tool-surface.ts` prints it per stack) and capped by the
 tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 55 | 138,766 bytes | 34,700 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,279 bytes | 23,600 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,282 bytes | 28,600 tokens |
+| Nothing configured yet | 55 | 139,306 bytes | 34,800 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,494 bytes | 23,600 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,739 bytes | 28,700 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -758,9 +759,9 @@ credentials runs beside `config.yaml` and imports `loadConfig`.
 `failures` carries what each service says is wrong with itself. Radarr,
 Sonarr, Whisparr, Lidarr, Prowlarr and Bazarr report their own health checks,
 NZBGet its `systemhealth` alerts (v26 and later), and Cleanuparr, Reclaimerr,
-Maintainerr, Dispatcharr, Shelfmark and SuggestArr their own status (see
-[Dispatcharr](#dispatcharr), [Shelfmark](#shelfmark) and
-[SuggestArr](#suggestarr) below). Grimmory reports unreachable libraries, old
+Maintainerr, Dispatcharr, Shelfmark, SuggestArr and Tracearr their own status (see
+[Dispatcharr](#dispatcharr), [Shelfmark](#shelfmark),
+[SuggestArr](#suggestarr) and [Tracearr](#tracearr) below). Grimmory reports unreachable libraries, old
 Bookdrop files and a newer release (see [Grimmory](#grimmory) below).
 
 Sonarr adds one of its own: a warning, from one read of its naming config, when
@@ -1073,6 +1074,22 @@ SuggestArr's API reports no version, so its row in `services` has none.
 
 **Unverified live** (SuggestArr): the delivery-queue read being skipped for a key that is not an administrator.
 
+### Tracearr
+
+With Tracearr configured, its findings say whether plays are being recorded:
+
+| Finding | Level |
+|---|---|
+| Tracearr cannot reach a media server, with a rejected login named as the cause when it is | error |
+| Tracearr has had no recent contact with a media server | warning |
+| No media server is connected to Tracearr | warning |
+
+A server switched to historical in Tracearr is left out: it keeps its history and
+is no longer contacted. These are what Tracearr last saw, so a media server can
+be up for arr-mcp and unreachable for Tracearr.
+
+**Unverified live** (Tracearr): every finding in the table. The server it was tested on had one media server, and it was up.
+
 ### Dispatcharr
 
 With Dispatcharr configured, its findings cover the live TV that Plex and
@@ -1237,6 +1254,37 @@ Each parameter is described in one sentence in the tool list. The detail
 `missing_from` exclude or rescale, and how they combine) is in the
 `arr://docs/get_library` resource.
 
+### What nobody in the household played
+
+`household_played` is offered with [Tracearr](configuration.md#tracearr)
+configured and `allow_other_users` on for every media server. `true` keeps the
+films and series anyone played or started, `false` those nobody did. It never
+says who. With this filter, each row with plays carries `household`:
+
+| Field | Meaning |
+| --- | --- |
+| `plays`, `lastPlayed` | Everyone's plays together, and the last UTC day with one |
+| `finished` | Films: someone saw it to the end |
+| `episodesPlayed`, `episodesFinished` | Series: how many episodes someone started, and saw to the end |
+
+`false` is a list to look at, not proof. Tracearr knows plays only since
+`household.since`, the day its history starts, so a film seen before that day
+looks unplayed unless the media server marks it played, which also counts. An
+unmatched title counts towards `household.notJudged` if it lacks an id or if
+any identified play of the same kind has no id source in common with it.
+For example, a TVDB id alone cannot rule out a play recorded only by TMDB.
+A title-only film play also leaves a same-name film unjudged if one year
+is missing. If Tracearr cannot be read, the filter refuses the request
+because everything would look unplayed.
+
+The `delete_media` preview says the same about the one title when its files go
+too, and lists `tracearr` as not checked when it cannot be read.
+
+On Plex, `allow_other_users` covers only this and the transcode totals; see
+[configuration](configuration.md#allow_other_users).
+
+**Unverified live** (Tracearr): household plays on Plex and Emby, with two media servers, and on a history older than a few months.
+
 ### The ids a write needs
 
 Every merged record carries, under `acquisition`:
@@ -1252,6 +1300,13 @@ and, under `playback`, `itemId`: the media server's own id, which is what
 `set_watched` takes. With Plex as primary that id is Plex's, so take it from
 `media_servers.jellyfin.itemId` instead, as
 [below](#which-media-server-has-it).
+
+With Plex, `playback.userRating` is the rating the signed-in account gave the
+title, from 0 to 10. It is absent when the title was never rated, never `0`.
+`get_media_details` carries the same `userRating` on the raw view
+(`service: "plex"` with an `id`). Plex only. Jellyfin and Emby have no numeric
+per-user rating to read, only a thumbs up or down, so their rows never carry
+the field.
 
 **An artist's `acquisition.id` is Lidarr's artist id**, which `update_media`
 takes as `id` to set its monitoring. An album id is not on a library row at all: take
@@ -1576,13 +1631,32 @@ that differs, or a name that shares nothing with the title.
 
 ## `get_playback`
 
-`scope` picks which of three reads answers the call, and defaults to `active`.
+`scope` picks which read answers the call, and defaults to `active`. `transcodes`
+is offered only with Tracearr configured.
 
 `scope: "active"` (the default): what can be continued, from Jellyfin's
 `/UserItems/Resume`. Each entry carries `percentComplete`, `positionSeconds` and
 `runtimeSeconds`. Emby's equivalent also lists the next episode of a series in
 progress, at position zero; those rows are left to `next_up`, so `active` holds
 only what was started.
+
+A `kind: "now_playing"` row from Jellyfin or Emby also carries `stream`, at every
+detail but `minimal`:
+
+| Field | Meaning |
+| --- | --- |
+| `method` | `direct_play`, `direct_stream` or `transcode`. A player reports it with a short delay, so a running transcode overrules a reported direct play |
+| `container`, `videoCodec`, `audioCodec`, `subtitleCodec` | The file, and the audio and subtitle track in use. A track the session does not point at is left out |
+| `transcode.container`, `transcode.videoCodec`, `transcode.audioCodec` | What the server delivers instead. A track passed through untouched is absent |
+| `transcode.reasons` | The server's own reasons, such as `VideoCodecNotSupported` |
+
+It exists only while something plays: neither server keeps it in its activity
+log. It says how this device plays the file, not how another would. Plex rows
+do not carry it.
+
+**Unverified live** (Emby): everything under `transcode`, and the codecs of the
+tracks. The captured session was a direct play, so only `method` and
+`container` are proven.
 
 To find films you are partway through: keep only `kind: "resume"`, keep entries
 with no `seriesTitle`, `season` or `episode` (those three appear only on an
@@ -1642,15 +1716,49 @@ series' ids, so they can still be matched once the item is gone. A Plex film
 deleted before it was stored keeps the release year its history row carries. A
 play stored while its item existed and seen again after its deletion stays one
 row: a film matched on title and a year either side, an episode on series,
-title, season and episode. The hourly sync leaves Plex music plays out. When the
-server and the store both have an item, the server's row is the one returned.
-With the Jellyfin Webhook plugin or a Plex webhook pointed at arr-mcp, a play is
-also stored the moment the server counts it watched, and a song too if you opt
-in ([Jellyfin](configuration.md#plays-from-jellyfin),
+title, season and episode, or on series, season and episode alone when either
+side has no title, so a play first seen after the episode was deleted joins the
+row the episode gets when it is added back. A film deleted before any year was
+stored for it is the exception: its history row carries only a title, which
+cannot tell a remake from its original, so the play is kept as a row of its own
+and history returns it twice. The hourly sync leaves Plex music plays out. When
+the server and the store both have an item, the server's row is the one
+returned, with the stored title if the server's row has lost it. With the
+Jellyfin Webhook plugin or a Plex webhook pointed at arr-mcp, a play is also
+stored the moment the server counts it watched, and a song too if you opt in
+([Jellyfin](configuration.md#plays-from-jellyfin),
 [Plex](configuration.md#plays-from-plex)). A store that fails costs only the
 stored rows. The Plays tab on the Logs page of the config UI shows how many
 plays are kept per media server and user, when each server last synced and the
 newest plays, and can clear the store.
+
+`scope: "transcodes"`: what the media server had to transcode, from
+[Tracearr](configuration.md#tracearr)'s history, films and episodes only. `since`
+sets the period and defaults to 90 days back; the other scopes refuse it.
+`summary` holds the totals:
+
+| Field | Meaning |
+| --- | --- |
+| `plays`, `transcodes`, `directStreams`, `directPlays` | As Tracearr recorded them. A resumed play counts once, by its first session. `unknownMethod` counts plays recorded without a method |
+| `reasons` | Each reason with the transcodes that carry it; one transcode can have several |
+| `videoCodecs`, `audioCodecs`, `resolutions`, `players` | Plays beside transcodes, for the file's codecs and the app that played it |
+| `user` | Whose plays these are. Absent when they are everyone's |
+| `since`, `oldestPlay`, `incomplete` | The period asked for, the oldest play in it, and whether only the newest 2,000 plays were read |
+
+`items` lists the titles that transcoded, most transcodes first, a series as one
+row; its codecs, resolutions and reasons are those of the transcoded plays. Compare
+plays with transcodes before blaming a file: when the same codec also plays
+direct elsewhere, the player is the cause. Tracearr does not record the container
+of a directly played file, so there is no rate per container, only the reasons
+that name it.
+
+The plays are the configured user's. With `allow_other_users` on and no `user`,
+they are everyone's on that media server, as totals without names. The user is
+matched on the id the media server gave them, for Plex on the username. A user
+Tracearr does not know gets a `note`, and an unreachable Tracearr is named in
+`degraded`, so neither reads as "nothing transcoded".
+
+**Unverified live** (Tracearr): the `transcodes` scope on Plex and Emby, and a history longer than one page. It was checked against a Tracearr that watches one Jellyfin, with 79 plays.
 
 Truncation is decided by `limit` (default 50) and reported through `truncated`.
 
@@ -1670,8 +1778,9 @@ reads as resume, zero or absent as next-up.
 
 **Plex answers for one user only.** A local `X-Plex-Token` is scoped to a
 single Plex account, so every Plex row here is that account's; other users would
-need plex.tv, which this adapter does not use. `services.plex.allow_other_users:
-true` is refused at config load.
+need plex.tv, which this adapter does not use. The exception is what Tracearr
+answers: with `services.plex.allow_other_users: true`, `scope: "transcodes"` counts
+every Plex user's plays as totals. Naming another Plex user is refused either way.
 
 **Known limitation:** the Plex user list assumes the token belongs to the
 server owner (`/accounts` id `1`). A managed user's token would be mislabelled
@@ -1921,6 +2030,9 @@ the services below add (`subtitle`, `strike`, `protected` and the rest), and
 **Unverified live** (SABnzbd): the `downloadLog` breakdown from `stage_log`, built from SABnzbd's source and unit tests.
 
 On a Radarr that ignores the `eventType` parameter (Radarr 4), the filter is applied here and `total` is an upper bound once the read stops early.
+Cleanuparr's `total` is one too when a read stops early, unless `event_type` is
+a type Cleanuparr can filter on itself (`stopped`, `imported`, `recovered`,
+`recategorised`): its own count includes events this tool leaves out.
 
 A failure's `reason` comes straight from the download client, URL-scrubbed on SABnzbd, fenced and untranslated, appears in the text line for failed download-client entries, and is capped per page with `…[truncated]` (or omitted with a top-level `note` when a large page leaves no room) to stay within the response budget. At `detail: "full"`, failed SABnzbd rows also carry `downloadLog` with the `Download` and `Servers` stage lines from `stage_log` (URL-scrubbed, fenced, leaving out `Source` and post-processing stages, and capped per slot and per page with `…[truncated]`, or omitted with a `note` when a large page leaves no room) showing download timing, missing-article counts and per-server usage. When a page's rows alone exceed the response size budget (for example many rows with long titles), `get_history` returns fewer rows with `truncated: true` and names the continuation `offset` in `note` when it fits. If a single row exceeds the ceiling on its own, its details are trimmed (leaving `truncated: false` when it is the only matching row) or the row is skipped with the next `offset` if required fields alone cannot fit.
 
@@ -3463,6 +3575,16 @@ service still has, like a sample or a file that is not an upgrade. Files the
 mapping leaves out keep the service's own match. The confirm token binds to
 the mapping, so a token from one mapping does not apply another.
 
+A file name the service cannot parse at all is the one case where that
+reprocess call cannot answer: Radarr and Sonarr parse the path inside it and
+fail before they read the id the mapping gave them, so the whole call comes
+back as an HTTP 500. The import itself does not need that parse, so the mapping
+stands on its own there: the preview marks the file "your mapping, which the
+service could not judge at all", and it imports at the quality the service
+recorded when it grabbed the release, or at Unknown when even the queue row is
+gone. A rejection the service made about a file it had matched itself is still
+kept, and a reprocess call that answers a 4xx is still an error.
+
 Outcomes that look alike and are not:
 
 - **Nothing to import**: the service sees no files for that download id. A
@@ -3615,6 +3737,10 @@ Removes a film from Radarr, a series or site from Sonarr or Whisparr, an artist
 from Lidarr, or a book from Grimmory. It takes `service` and `id`, never a
 title, with `id` from `acquisition.id` on a `get_library` or `get_media_details`
 record. `destructive` tier, and the preview comes first.
+
+For a whole film or series deleted with its files, the preview includes
+[household plays](#get_library) when Tracearr can judge the title. A missing
+playback summary does not mean nobody watched it.
 
 **Unverified live** (Grimmory): deleting a book.
 

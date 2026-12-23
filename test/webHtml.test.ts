@@ -148,8 +148,8 @@ describe('grouping the disks a stack reports', () => {
     /**
      * Not every service has byte precision to report.
      *
-     * SABnzbd returns disk space as gigabytes in a string — `arrRatings`' sibling
-     * comment in `sabnzbd.ts` records a live 5.0.4 answering `"4711.95"` — so its
+     * SABnzbd returns disk space as gigabytes in a string: `arrRatings`' sibling
+     * comment in `sabnzbd.ts` records a live 5.0.4 answering `"4711.95"`, so its
      * quantum is 0.01 GB, about 10.7 MB. The *arrs return exact byte counts. The
      * same filesystem therefore arrives from the two of them several megabytes
      * apart, `humanBytes` rounds both to `4.6 TB`, and a reader sees one disk
@@ -353,6 +353,28 @@ describe('the client script', () => {
         expect(JS).not.toMatch(/\.(inner|outer)HTML\s*(=[^=]|\+=)/);
         expect(JS).not.toMatch(/insertAdjacentHTML\s*\(/);
         expect(JS).not.toMatch(/document\s*\.\s*write\s*\(/);
+    });
+
+    it('disables hidden add fields and restores them when switching back', () => {
+        let change = () => {};
+        const picker = { value: 'radarr', addEventListener: (_: string, fn: () => void) => { change = fn; } };
+        const input = { disabled: false };
+        const field = { dataset: { only: 'sonarr' }, hidden: false, querySelectorAll: () => [input] };
+        const dialog = { querySelectorAll: () => [field], querySelector: () => null };
+        const document = {
+            addEventListener: () => {},
+            getElementById: (id: string) => id === 'add-service' ? dialog : id === 'add.type' ? picker : null,
+            querySelectorAll: () => [],
+            querySelector: () => null
+        };
+        new Function('document', JS)(document);
+        expect([field.hidden, input.disabled]).toEqual([true, true]);
+        picker.value = 'sonarr';
+        change();
+        expect([field.hidden, input.disabled]).toEqual([false, false]);
+        picker.value = 'radarr';
+        change();
+        expect([field.hidden, input.disabled]).toEqual([true, true]);
     });
 
     // The specific one that got through: a remedy is printed under its detail,

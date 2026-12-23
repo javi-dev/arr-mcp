@@ -11,8 +11,8 @@ import { jsonResponse, serving } from './helpers/serve.ts';
 
 const read = (name: string): unknown => JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures/plex', name), 'utf8'));
 
-// Captured from a live Plex Media Server 1.43.3.10896 (issue #180) — see
-// docs/superpowers/plans/2026-08-31-plex-adapter.md.
+// Captured from a live Plex Media Server 1.43.3.10896 (issue #180); see
+// docs/personal/superpowers/plans/2026-08-31-plex-adapter.md.
 const IDENTITY = read('identity.json');
 const ACCOUNTS = read('accounts.json');
 const CAPTURED_SECTIONS = read('sections.json');
@@ -132,7 +132,7 @@ describe('PlexAdapter', () => {
 
     /**
      * A 404 at `/accounts` is the endpoint declining to name the owner, which
-     * is the case `default_user` already exists to cover — not a missing user.
+     * is the case `default_user` already exists to cover, not a missing user.
      * The two arrive as the same `NotFound` kind, and `library.ts` propagates
      * `NotFound` rather than degrading, so letting this one escape failed the
      * whole `get_library` read on a stack whose *arr half was healthy (#234).
@@ -226,7 +226,7 @@ describe('PlexAdapter', () => {
         it('matches a session whose User.id came back as a JSON number, not a string', async () => {
             // Plex's XML-derived JSON is inconsistent about id types. A strict
             // `===` against the string user id would drop every session and
-            // read as "nothing playing" forever — see C1 in the fix report.
+            // read as "nothing playing" forever: see C1 in the fix report.
             const numericUser = {
                 MediaContainer: {
                     Metadata: [{ ...SESSIONS.MediaContainer.Metadata[0], User: { id: 1, title: 'Bartus' } }]
@@ -275,8 +275,8 @@ describe('PlexAdapter', () => {
 
         it('dedupes the currently playing item against its own onDeck resume row, keeping now_playing', async () => {
             // Verified live: a session's ratingKey also shows up in onDeck, so
-            // an un-deduped read reports one item twice — once as now_playing,
-            // once as resume — and doubles it in `total`. See F1.
+            // an un-deduped read reports one item twice (once as now_playing,
+            // once as resume) and doubles it in `total`. See F1.
             const onDeck = {
                 MediaContainer: {
                     Metadata: [{ ratingKey: '1234', title: 'Pilot', viewOffset: 600_000, duration: 2_700_000 }]
@@ -371,7 +371,7 @@ describe('PlexAdapter', () => {
         });
 
         it('filters server-wide history to the resolved user by accountID', async () => {
-            // /status/sessions/history/all is server-wide — it carries every
+            // /status/sessions/history/all is server-wide: it carries every
             // account's rows, not just the token owner's. Attributing all of
             // them to `user.name` would report a household guest's viewing as
             // the owner's. See I4.
@@ -398,7 +398,7 @@ describe('PlexAdapter', () => {
                 const url = new URL(input instanceof Request ? input.url : String(input));
                 if (url.pathname !== '/status/sessions/history/all') return jsonResponse({ message: 'not found' }, 404);
                 // No explicit start (today's code) must read as the first
-                // page, same as an explicit start=0 — otherwise a call that
+                // page, same as an explicit start=0: otherwise a call that
                 // never pages at all would satisfy this test by accident.
                 const start = url.searchParams.get('X-Plex-Container-Start') ?? '0';
                 return jsonResponse({ MediaContainer: { Metadata: start === '0' ? foreign : mine } });
@@ -412,7 +412,7 @@ describe('PlexAdapter', () => {
         it('gives up after a bounded scan of a huge foreign-heavy history rather than reading it all', async () => {
             // A server with years of other households' history must not turn
             // one call into thousands of requests. Hitting the bound returns
-            // whatever of this user's rows were found — honest, not silent —
+            // whatever of this user's rows were found (honest, not silent)
             // rather than throwing (this is Plex genuinely paging, not
             // ignoring the pagination window). See F4.
             let calls = 0;
@@ -460,8 +460,9 @@ describe('PlexAdapter', () => {
         });
 
         it('keeps a deleted film its release year, which its history row still carries', async () => {
-            // A deleted item's history row has no ratingKey, guid or year,
-            // only title, type and originallyAvailableAt (seen on a live server).
+            // A deleted item's history row has no ratingKey, guid or year. A
+            // film's can keep its title, type and originallyAvailableAt, an
+            // episode's its series and numbering too (seen on a live server).
             const history = {
                 MediaContainer: {
                     Metadata: [
@@ -505,7 +506,7 @@ describe('PlexAdapter', () => {
             expect(nextUp).toEqual([expect.objectContaining({ kind: 'next_up', itemId: 'n1' })]);
         });
 
-        it('excludes onDeck rows with a non-zero viewOffset from next up — those are resumes', async () => {
+        it('excludes onDeck rows with a non-zero viewOffset from next up: those are resumes', async () => {
             const onDeck = { MediaContainer: { Metadata: [{ ratingKey: 'r1', title: 'Resuming', viewOffset: 300_000 }] } };
             const { adapter } = plex({ '/library/onDeck': onDeck });
             expect(await adapter.getNextUp({ id: '1', name: 'Bartus' })).toEqual([]);
@@ -556,6 +557,19 @@ describe('PlexAdapter', () => {
             });
             const items = await adapter.listUserLibrary({ id: '1', name: 'Bartus' });
             expect(items.map(i => i.kind).sort()).toEqual(['movie', 'series']);
+        });
+
+        it('puts the user rating on playback only for rated items', async () => {
+            const { adapter } = plex({
+                '/library/sections': SECTIONS,
+                [`/library/sections/1/all${withPaging(0)}`]: page([
+                    { ratingKey: 'm1', title: 'Rated', type: 'movie', userRating: 9 },
+                    { ratingKey: 'm2', title: 'Unrated', type: 'movie' }
+                ]),
+                [`/library/sections/2/all${withPaging(0)}`]: page([])
+            });
+            const items = await adapter.listUserLibrary({ id: '1', name: 'Bartus' });
+            expect(items.map(i => i.playback?.userRating)).toEqual([9, undefined]);
         });
 
         it('pages by header and by query', async () => {
@@ -667,8 +681,8 @@ describe('PlexAdapter', () => {
 
         it('throws instead of looping forever when the server ignores the pagination window', async () => {
             // A server that ignores X-Plex-Container-Start/Size as query
-            // parameters or headers — Jellyfin does exactly this to a param it does not
-            // recognise — would otherwise hand back the whole library on
+            // parameters or headers (Jellyfin does exactly this to a param it does not
+            // recognise) would otherwise hand back the whole library on
             // every call, so `rows.length < PAGE_SIZE` never fires. See C2.
             const fullPage = Array.from({ length: 500 }, (_, i) => ({ ratingKey: `m${i}`, title: `Movie ${i}` }));
             const fetchImpl = (async (input: string | URL | Request) => {
@@ -687,11 +701,11 @@ describe('PlexAdapter', () => {
 
         it('throws instead of looping forever when the server ignores paging and the leading row has no ratingKey', async () => {
             // Same non-advancing server as above, but the guard used to key
-            // only on rows[0].ratingKey — a row shape with no ratingKey at all
+            // only on rows[0].ratingKey: a row shape with no ratingKey at all
             // (an aggregate or a malformed row) made `firstKey` undefined on
             // every page, so `firstKey === previousFirstKey` never tripped.
             // Without the fix this still eventually throws, but only after
-            // riding the loop out to the 1000-page cap — so the assertion
+            // riding the loop out to the 1000-page cap, so the assertion
             // below is on *how fast* it throws, not just that it does. See G5.
             const fullPage = Array.from({ length: 500 }, (_, i) => ({ title: `Movie ${i}` }));
             let sectionCalls = 0;
@@ -714,7 +728,7 @@ describe('PlexAdapter', () => {
         }, 2000);
 
         it('does not throw when two adjacent pages legitimately share the same leading ratingKey', async () => {
-            // ratingKey identifies media, not a viewing event — two different
+            // ratingKey identifies media, not a viewing event: two different
             // pages can genuinely lead with the same one. The old guard
             // fingerprinted only the leading row, so this false-positived as
             // "paging did not advance" even though every other row on the
@@ -755,7 +769,7 @@ describe('PlexAdapter', () => {
             expect(series).toMatchObject({ ids: { tvdb: 121361 }, seasons: [{ season: 1, watched: 1 }] });
         });
 
-        it('drops a series with no external id — it could never join', async () => {
+        it('drops a series with no external id: it could never join', async () => {
             const { adapter } = plex({
                 '/library/sections': { MediaContainer: { Directory: [{ key: '2', type: 'show' }] } },
                 [`/library/sections/2/all${withPaging(0)}`]: page([{ ratingKey: 's1', title: 'No Ids' }]),
@@ -773,7 +787,7 @@ describe('PlexAdapter', () => {
             expect(await adapter.search('fight club', 'indexers')).toEqual([]);
         });
 
-        it('sends includeGuids=1 on /search — without it Plex returns zero Guid children', async () => {
+        it('sends includeGuids=1 on /search: without it Plex returns zero Guid children', async () => {
             // Verified live: the identical query returned 0 Guid children
             // without this param and 55 with it. The paged section read
             // already sends it; /search did not, so anything resolved
@@ -826,6 +840,14 @@ describe('PlexAdapter', () => {
             expect(details.overview?.startsWith('<<untrusted:plex.summary>>')).toBe(true);
             expect(details.path?.startsWith('<<untrusted:plex.file>>')).toBe(true);
             expect(details.sizeBytes).toBe(123);
+        });
+
+        it('carries the user rating when set, and nothing when unrated', async () => {
+            const row = (extra: object) => ({ MediaContainer: { Metadata: [{ ratingKey: '7', type: 'movie', title: 'Heat', ...extra }] } });
+            const rated = plex({ '/library/metadata/7': row({ userRating: 8.5 }) });
+            expect((await rated.adapter.getMediaDetails('7')).userRating).toBe(8.5);
+            const unrated = plex({ '/library/metadata/7': row({}) });
+            expect('userRating' in (await unrated.adapter.getMediaDetails('7'))).toBe(false);
         });
 
         it('answers kind: item for anything Plex does not call movie or show', async () => {
@@ -1222,7 +1244,7 @@ describe('PlexAdapter', () => {
     });
 
     // Each captured response carries the real noise a live 1.43.3.10896
-    // sends alongside the fields the adapter reads — Role, Writer,
+    // sends alongside the fields the adapter reads: Role, Writer,
     // UltraBlurColors, Field, and the rest #toIndexItem etc. never touch.
     // The hand-built cases above prove individual branches; these prove the
     // adapter still finds its fields inside that whole real shape.
@@ -1370,7 +1392,7 @@ describe('PlexAdapter', () => {
             const resuming = (await adapter.getPlayback({ id: '1', name: 'viewer' })).filter(e => e.kind === 'resume');
             const nextUp = await adapter.getNextUp({ id: '1', name: 'viewer' });
             // Of the 17 captured rows, 6 carry a positive viewOffset (resume).
-            // The rest are next-up — some omit the key, some carry it explicitly
+            // The rest are next-up: some omit the key, some carry it explicitly
             // zeroed, and #isResuming treats both the same. See #isResuming.
             expect(resuming).toHaveLength(6);
             expect(nextUp).toHaveLength(11);
@@ -1386,7 +1408,7 @@ describe('PlexAdapter', () => {
         it('keeps only movie/show rows from a real /search response, dropping episodes', async () => {
             const { adapter } = plex({ '/search': CAPTURED_SEARCH });
             const hits = await adapter.search('a', 'library');
-            // 45 captured rows: 15 movie, 15 show, 15 episode — only the first two kinds join to Radarr/Sonarr.
+            // 45 captured rows: 15 movie, 15 show, 15 episode. Only the first two kinds join to Radarr/Sonarr.
             expect(hits).toHaveLength(30);
             const first = hits.find(h => h.id === '78430');
             expect(first).toMatchObject({ kind: 'movie', year: 2013, ids: { imdb: 'tt1606378', tmdb: 47964, tvdb: 686 } });

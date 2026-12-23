@@ -390,6 +390,7 @@ export const NON_TITLE_ENDPOINTS: Readonly<Record<ServiceId, readonly string[]>>
     dispatcharr: ['version', 'm3u-accounts', 'epg-sources'],
     grimmory: ['healthcheck', 'version', 'libraries', 'libraries-health', 'bookdrop-notification', 'audit-logs', 'metadata-providers'],
     shelfmark: ['health', 'stats', 'config'],
+    tracearr: ['health', 'servers', 'users'],
     suggestarr: ['status', 'health', 'me', 'jobs', 'requests-stats', 'installation-stats']
 };
 
@@ -1079,6 +1080,8 @@ export class TitleScrubber {
                 return this.#scrubMaintainerr(endpoint, body);
             case 'shelfmark':
                 return this.#scrubShelfmark(endpoint, body);
+            case 'tracearr':
+                return this.#scrubTracearr(endpoint, body);
             case 'suggestarr':
                 return this.#scrubSuggestarr(endpoint, body);
             case 'sabnzbd':
@@ -3679,6 +3682,20 @@ export class TitleScrubber {
             ...body,
             data: (body.data as unknown[]).map(row => (isRow(row) ? this.#scrubSuggestarrMediaRow(row) : row))
         };
+    }
+
+    #scrubTracearr(endpoint: string, body: unknown): unknown {
+        if (!['history', 'watched-movies', 'watched-episodes'].includes(endpoint) || !isRow(body) || !Array.isArray(body.data)) return body;
+        const data = (body.data as unknown[]).map(row => {
+            if (!isRow(row)) return row;
+            const out = { ...row };
+            // Tracearr's capture step already substitutes ids, so they cannot link titles to other services.
+            for (const key of ['title', 'media_title', 'show_title']) {
+                if (nonEmptyString(row[key])) out[key] = this.assignLabel('title', row[key], []);
+            }
+            return out;
+        });
+        return { ...body, data };
     }
 
     #scrubSuggestarrMediaRow(row: Row): Row {

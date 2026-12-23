@@ -50,6 +50,17 @@ const tokenOf = (rng: () => number, prefix: string): string => {
 };
 
 describe('TitleScrubber cross-endpoint and cross-service consistency', () => {
+    it('scrubs Tracearr titles consistently across history and watched media without changing play counts', () => {
+        const scrubber = createTitleScrubber();
+        const history = scrubber.scrub('tracearr', 'history', { data: [{ media_title: 'CanaryEpisode', show_title: 'CanarySeries' }] });
+        expect(history).toEqual({ data: [{ media_title: 'Title 1', show_title: 'Title 2' }] });
+        const watched = { data: [{ title: 'CanaryEpisode', show_title: 'CanarySeries', plays: 3 }] };
+        expect(scrubber.scrub('tracearr', 'watched-episodes', watched)).toEqual({ data: [{ title: 'Title 1', show_title: 'Title 2', plays: 3 }] });
+        expect(scrubber.scrub('tracearr', 'watched-movies', { data: [{ title: 'CanaryMovie', show_title: null }] })).toEqual({
+            data: [{ title: 'Title 3', show_title: null }]
+        });
+    });
+
     it('assigns one deterministic Title N across Radarr, Bazarr, Jellyfin, Seerr, Maintainerr and SuggestArr while preserving IDs and multi-root links', () => {
         const scrubber = createTitleScrubber();
 

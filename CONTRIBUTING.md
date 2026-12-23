@@ -86,8 +86,9 @@ UI, the docs, commit messages and pull requests. Two rules:
 - **No em dashes**, and no en dash or `--` standing in for one. Pick the
   punctuation that says how the two parts relate: a period, comma, colon,
   semicolon or parentheses. `test/writingStyle.test.ts` fails on an em or en
-  dash anywhere in `src/` or the docs. `CHANGELOG.md` is exempt because
-  release-please writes it.
+  dash anywhere in `src/`, `test/`, `scripts/`, the docs or the config files.
+  `CHANGELOG.md` is exempt because release-please writes it, and
+  `test/fixtures/` because it holds what the services really answered.
 - **No other AI writing patterns.** Look for a contrast that only adds weight
   ("not just X, but Y"), a one-line closer that repeats the paragraph, an
   opener that announces the point instead of making it, three items where the
@@ -316,10 +317,37 @@ service in no slot at all is a different product.
   Jellyfin servers arr-mcp already watches get their live TV, so a failing
   playlist or guide is a fault in the stack `get_stack_health` is asked about. That
   precedent does not extend to analytics or other services that merely sit
-  near a media server, which is why Tautulli stays below. Building
+  near a media server; Tautulli, next, has a waiver of its own. Building
   playlists, that is channel profiles, needs its own case: it spends at least
   one new tool against the ceiling, and its writes change what every client of
   that playlist sees.
+
+**Beside the chain: what playback says about the next download**
+
+- **Tracearr: the plays themselves.** The adapter has shipped, read-only, by
+  maintainer waiver on 2026-12-19, with its health in `get_stack_health`,
+  what transcoded in `get_playback`, and whether anyone played a title in
+  `get_library` and the `delete_media` preview. It
+  missed two checks above: only the maintainer asked for it, and play tracking
+  never passes through the chain `diagnose_media` walks. The waiver rests on the
+  same reason as Tautulli's, next: what transcodes, and what nobody watches,
+  is a reason to change what Radarr and Sonarr keep and download. Jellyfin keeps
+  no record of a past transcode either. It reads its history for
+  that and nothing else: account rules, stream limits and per-person statistics
+  stay out, and another person's plays need `allow_other_users`.
+
+- **Tautulli: help wanted, read-only.** Accepted by maintainer waiver on
+  2026-12-19, and not built yet. It misses one check above: watch analytics never
+  pass through the chain `diagnose_media` walks. The waiver rests on
+  [#780](https://github.com/bardesss/arr-mcp/issues/780): which files transcode,
+  and why, is a reason to change what Radarr and Sonarr download next, and
+  Plex's own history rows do not say whether a play was transcoded.
+
+  **The scope is narrow.** Reads only, limited to what transcodes and why, and
+  preferably in an existing tool. General watch statistics stay out, and changing
+  a profile stays a separate step. Another person's plays need
+  `allow_other_users`, as they do in `get_playback`. The maintainer runs neither
+  Plex nor Tautulli, so a pull request needs fixtures from a live instance.
 
 **Beside the chain: the books the same stack downloads**
 
@@ -354,8 +382,6 @@ Named and **not** accepted, so nobody spends a weekend finding out:
 - **Readarr.** Archived upstream. Nothing to track.
 - **Chaptarr.** Public since June 2026, so it misses on age alone: a date, not
   a no.
-- **Tautulli.** Plex watch analytics. Real and well-run, and off the chain; it
-  cannot make `diagnose_media` smarter, which makes it a second product.
 - **Recyclarr.** A config sync tool rather than a service with state worth
   asking about. There is no question `diagnose_media` would put to it.
 - **autobrr.** Sits beside the chain rather than on it; it filters releases
@@ -424,7 +450,7 @@ around them.
    `get_library`'s `presence` join reads, because that join needs a single
    counterparty.
 6. **Decide whether it can be configured twice**, and say so in the adapter.
-   Ten of the twenty-three services can be. Copying `plex.ts` gets you
+   Ten of the twenty-four services can be. Copying `plex.ts` gets you
    `readonly id: string = '<type>'`, the *single*-instance shape, which fails
    closed if wrong. Making it multi-instance is four moves:
 
@@ -482,7 +508,7 @@ tasks whose names contain "Refresh", only one of which is the library scan, and
 Jellyfin's task names are localised (a Dutch server returns "Mediabibliotheek
 scannen").
 
-Nine of the twenty-three services publish no usable OpenAPI spec, and five more
+Nine of the twenty-four services publish no usable OpenAPI spec, and six more
 have hand-written adapters anyway, so the adapter interface is defined by us and
 must stay hand-writable. Code generation is an implementation detail inside an
 adapter, never the shape of the contract.
@@ -586,7 +612,8 @@ fixtures captured from 0.33.0 and pins the minor it was written for instead.
 Shelfmark publishes no spec, only a written API page, and is hand-written
 against fixtures captured from v1.6.1. SuggestArr serves OpenAPI at runtime on
 its public `/api/v1`, and its adapter reads few enough fields that it is not
-vendored either, against fixtures captured from v3.5.0. Maintainerr serves
+vendored either, against fixtures captured from v3.5.0. Tracearr serves OpenAPI
+at runtime too, behind its API key, and its adapter reads four routes. Maintainerr serves
 OpenAPI only at
 runtime (`/api/swagger-json`), so its adapter is hand-written against fixtures
 captured from 3.33.0. Emby serves its swagger only from the running server, so
@@ -602,10 +629,15 @@ The two catch different halves: the contract test, a field an adapter reads
 that is no longer declared; the typecheck, one that changed shape under a
 mapper. A red run means either; the PR body names the failing entries.
 
-The PR is opened with the default `GITHUB_TOKEN`, which GitHub refuses to let
-trigger other workflows, so it arrives with no status checks. Close and reopen
-it to run CI. The twelve hand-written services are invisible to this check: only
-a live call catches their drift.
+The PR is opened with `DRIFT_PR_TOKEN`, a repo secret holding a fine-grained
+PAT limited to this repository with read and write on Contents and Pull
+requests. A PR opened with the default `GITHUB_TOKEN` raises no `pull_request`
+event, so CI would never run on it, and dispatching `ci.yml` against the branch
+does not help: those check runs land on the commit but do not count for the PR.
+If the secret is missing or the token has expired, the job falls back to
+`GITHUB_TOKEN` and the PR opens with no checks. Close and reopen it to run CI,
+then renew the token. The twelve hand-written services are invisible to this
+check: only a live call catches their drift.
 
 Two things worth knowing before you touch this:
 

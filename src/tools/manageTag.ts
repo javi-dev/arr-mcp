@@ -57,7 +57,7 @@ const ManageTagInput = z.object({
     id: z.coerce
         .number()
         .int()
-        .positive()
+        .min(1)
         .optional()
         .describe('rename or delete: existing tag id (alternative to `label`).'),
     label: z
