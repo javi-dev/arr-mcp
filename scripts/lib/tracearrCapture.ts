@@ -1,7 +1,7 @@
 import { isRow, type Row } from './redact.ts';
 
-function mapper(label: (n: number) => string, normalize = (s: string) => s) {
-    const labels = new Map<string, string>();
+function mapper<T extends string | number>(label: (n: number) => T, normalize = (s: string) => s) {
+    const labels = new Map<string, T>();
     return (value: unknown) => {
         if (typeof value !== 'string' && typeof value !== 'number') return value === null ? null : undefined;
         const key = normalize(String(value));
@@ -74,5 +74,48 @@ export function createTracearrCapture() {
             meta: { nextCursor: null }
         };
     };
-    return { servers, users, history };
+    // Map each original id separately. Two servers can have different media ids
+    // for the same show while agreeing on its external ids.
+    const media = uuid(3);
+    const imdb = mapper(n => `tt${String(n).padStart(7, '0')}`);
+    const tmdb = mapper(n => n);
+    const tvdb = mapper(n => n);
+    const title = mapper(n => `Title ${n}`);
+    const titleOf = (r: Row, prefix: '' | 'show_') => {
+        const name = r[prefix + 'title'];
+        if (name == null) return name;
+        for (const field of ['media_id', 'tmdb_id', 'tvdb_id', 'imdb_id', 'title']) {
+            const key = prefix + field;
+            const value = r[key];
+            if (typeof value === 'number' || (typeof value === 'string' && value !== '')) return title(`${key}:${value}`);
+        }
+        return undefined;
+    };
+    const count = (value: unknown) => typeof value === 'number' || value === null ? value : undefined;
+    const day = mapper(n => new Date(Date.UTC(2026, 0, 29 - n)).toISOString().slice(0, 10));
+    const played = (body: unknown) => ({
+        data: rows(body).map((r): Row => ({
+            media_id: media(r.media_id),
+            media_type: r.media_type,
+            title: titleOf(r, ''),
+            year: r.year == null ? r.year : 2020,
+            imdb_id: imdb(r.imdb_id),
+            tmdb_id: tmdb(r.tmdb_id),
+            tvdb_id: tvdb(r.tvdb_id),
+            show_media_id: media(r.show_media_id),
+            show_title: titleOf(r, 'show_'),
+            show_imdb_id: imdb(r.show_imdb_id),
+            show_tmdb_id: tmdb(r.show_tmdb_id),
+            show_tvdb_id: tvdb(r.show_tvdb_id),
+            season_number: count(r.season_number),
+            episode_number: count(r.episode_number),
+            watched_state: r.watched_state,
+            plays: count(r.plays),
+            last_watched_day: day(r.last_watched_day),
+            episodes_watched: count(r.episodes_watched),
+            episode_count: count(r.episode_count)
+        })),
+        meta: { nextCursor: null }
+    });
+    return { servers, users, history, played };
 }

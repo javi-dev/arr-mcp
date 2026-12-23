@@ -27,3 +27,35 @@ it('links plays to the right account when one identity has accounts on two serve
     );
     expect(JSON.stringify([identity, plays])).not.toMatch(/"(account\d|external\d|identity|a|b)"/);
 });
+
+it('keeps series distinct and preserves repeated episodes and specials in watched media', () => {
+    const capture = createTracearrCapture();
+    const episode = (id: number, season: number, number: number) => ({
+        show_media_id: 'series-' + id, show_title: 'CanarySeries' + id, show_imdb_id: 'tt' + id,
+        show_tmdb_id: id, show_tvdb_id: id + 10, season_number: season, episode_number: number,
+        media_id: [id, season, number].join('-'), title: 'CanaryEpisode', media_type: 'episode'
+    });
+    const data = [episode(41, 0, 7), episode(42, 0, 7), episode(41, 2, 1)];
+    const [first, other, next] = capture.played({ data }).data;
+    for (const key of ['show_media_id', 'show_title', 'show_imdb_id', 'show_tmdb_id', 'show_tvdb_id']) {
+        expect(first![key]).toBeDefined();
+        expect(first![key]).toBe(next![key]);
+        expect(first![key]).not.toBe(other![key]);
+    }
+    expect(first).toMatchObject({ season_number: 0, episode_number: 7 });
+    expect(next).toMatchObject({ season_number: 2, episode_number: 1 });
+    const repeated = capture.played({ data: data.toReversed() }).data[2];
+    expect(repeated).toEqual(first);
+    expect(JSON.stringify([first, other, next])).not.toMatch(/Canary|series-|tt41|tt42/);
+});
+
+it('separates show id sources and keeps absent fields empty', () => {
+    const capture = createTracearrCapture();
+    const base = { show_media_id: null, show_title: 'CanarySeries', season_number: null, episode_number: null };
+    const [tmdb, tvdb, repeat] = capture.played({ data: [
+        { ...base, show_tmdb_id: 50 }, { ...base, show_tvdb_id: 50 }, { ...base, show_tmdb_id: 50 }
+    ] }).data;
+    expect(tmdb!.show_title).not.toBe(tvdb!.show_title);
+    expect(tmdb).toEqual(repeat);
+    expect(tmdb).toMatchObject({ show_media_id: null, season_number: null, episode_number: null });
+});
