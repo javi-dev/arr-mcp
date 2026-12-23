@@ -270,9 +270,9 @@ tests:
 
 | Stack | Tools listed | `tools/list` | Roughly |
 | --- | --- | --- | --- |
-| Nothing configured yet | 55 | 138,766 bytes | 34,700 tokens |
-| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,279 bytes | 23,600 tokens |
-| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,282 bytes | 28,600 tokens |
+| Nothing configured yet | 55 | 139,306 bytes | 34,800 tokens |
+| Radarr, Sonarr, SABnzbd, Jellyfin | 41 | 94,494 bytes | 23,600 tokens |
+| Those four, plus Lidarr, Prowlarr, Bazarr and Seerr | 47 | 114,739 bytes | 28,700 tokens |
 
 Four limits hold it there, each one asserted in `test/app.test.ts`:
 
@@ -1259,7 +1259,7 @@ Each parameter is described in one sentence in the tool list. The detail
 `household_played` is offered with [Tracearr](configuration.md#tracearr)
 configured and `allow_other_users` on for every media server. `true` keeps the
 films and series anyone played or started, `false` those nobody did. It never
-says who. Each row with plays carries `household`:
+says who. With this filter, each row with plays carries `household`:
 
 | Field | Meaning |
 | --- | --- |
@@ -1273,7 +1273,8 @@ looks unplayed unless the media server marks it played, which also counts. An
 unmatched title counts towards `household.notJudged` if it lacks an id or if
 any identified play of the same kind has no id source in common with it.
 For example, a TVDB id alone cannot rule out a play recorded only by TMDB.
-When Tracearr cannot be read the filter is refused,
+A title-only film play also leaves a same-name film unjudged if one year
+is missing. If Tracearr cannot be read, the filter refuses the request
 because everything would look unplayed.
 
 The `delete_media` preview says the same about the one title when its files go
@@ -3736,6 +3737,10 @@ Removes a film from Radarr, a series or site from Sonarr or Whisparr, an artist
 from Lidarr, or a book from Grimmory. It takes `service` and `id`, never a
 title, with `id` from `acquisition.id` on a `get_library` or `get_media_details`
 record. `destructive` tier, and the preview comes first.
+
+For a whole film or series deleted with its files, the preview includes
+[household plays](#get_library) when Tracearr can judge the title. A missing
+playback summary does not mean nobody watched it.
 
 **Unverified live** (Grimmory): deleting a book.
 

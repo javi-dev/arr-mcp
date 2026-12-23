@@ -90,24 +90,27 @@ export class HouseholdPlays {
             const ids = await serverIds();
             const lists = await Promise.all(ids.flatMap(id => [tracearr.getPlayed(id, 'movie'), tracearr.getPlayed(id, 'episode')]));
             const index = new Map<string, TracearrPlayed[]>();
+            const titleOnlyFilms = new Set<string>();
             // Each distinct set of id sources must be comparable before ruling out a play.
             // There are at most seven nonempty sets per kind, even for a long history.
             const coverage = { movie: new Map<string, (typeof ID_SOURCES)[number][]>(), series: new Map<string, (typeof ID_SOURCES)[number][]>() };
             for (const row of lists.flat()) {
                 const { kind, ids, title } = identityOf(row);
                 const keys = idKeys(kind, ids);
-                if (keys.length === 0) keys.push(titleKey(kind, title, row.year ?? undefined));
-                else {
+                if (keys.length === 0) {
+                    keys.push(titleKey(kind, title, row.year ?? undefined));
+                    if (kind === 'movie') titleOnlyFilms.add(titleKey(kind, title, undefined));
+                } else {
                     const sources = ID_SOURCES.filter(source => ids[source] !== undefined);
                     coverage[kind].set(sources.join(','), sources);
                 }
                 for (const key of keys) index.set(key, [...(index.get(key) ?? []), row]);
             }
-            return { index, coverage };
+            return { index, coverage, titleOnlyFilms };
         });
 
         return new HouseholdPlays(async () => {
-            const [since, { index, coverage }] = await Promise.all([starts(), plays()]);
+            const [since, { index, coverage, titleOnlyFilms }] = await Promise.all([starts(), plays()]);
             const of = (item: MergedItem): HouseholdPlay | undefined => {
                 if (item.kind !== 'movie' && item.kind !== 'series') return undefined;
                 const keys = [...idKeys(item.kind, item.ids), titleKey(item.kind, item.title, item.year)];
@@ -118,6 +121,11 @@ export class HouseholdPlays {
             const canJudge = (item: MergedItem): boolean => {
                 if (item.kind !== 'movie' && item.kind !== 'series') return false;
                 if (idKeys(item.kind, item.ids).length === 0) return false;
+                // With a missing year on either side, the title alone cannot rule out a remake.
+                if (item.kind === 'movie') {
+                    const key = titleKey('movie', item.title, undefined);
+                    if (item.year === undefined ? titleOnlyFilms.has(key) : index.has(key)) return false;
+                }
                 for (const sources of coverage[item.kind].values()) {
                     if (!sources.some(source => item.ids[source] !== undefined)) return false;
                 }

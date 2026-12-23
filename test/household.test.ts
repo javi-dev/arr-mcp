@@ -100,6 +100,18 @@ describe('household plays: what was played', () => {
         const plays = await read({ rows: [bare] });
         expect(plays.of(film({ title: fenceText('some film', { service: 'radarr', field: 'title' }) }))).toBeDefined();
         expect(plays.of(film({ year: 1990 }))).toBeUndefined();
+        expect(plays.canJudge(film({ year: 1990 }))).toBe(true);
+    });
+
+    it.each([[null, 2020], [2020, undefined]] as const)('leaves a title-only play with years %s and %s unjudged', async (year, libraryYear) => {
+        const plays = await read({ rows: [movie({ tmdb_id: null, imdb_id: null, year })] });
+        const item = film({ title: fenceText('some film', { service: 'radarr', field: 'title' }) });
+        if (libraryYear === undefined) delete item.year;
+        expect(plays.of(item)).toBeUndefined();
+        expect(plays.canJudge(item)).toBe(false);
+        expect(householdSentence('Title 1', item, plays)).toBeUndefined();
+        expect(plays.canJudge(film({ title: 'Title 2' }))).toBe(true);
+        expect(plays.canJudge(show())).toBe(true);
     });
 
     it('adds two media servers together', async () => {
