@@ -180,23 +180,34 @@ TheTVDB), except `series_type` and `monitor_new_items`, which it does not
 take, and `monitor: "pilot"`, which a site has no equivalent of. Only Whisparr V2 is supported;
 `get_stack_health` reports a V3 (Eros) instance as an unsupported version.
 
-## Every tool answers the same way
+## Reading results and paging through lists
 
-Every read tool but `diagnose_media` takes `detail` (`minimal`/`standard`/`full`) and
-`limit`, and reports `{ total, returned, offset, truncated }`: a truncated
-answer always says so.
+**Paging.** Look for `offset` in the tool's `inputSchema`. The 15 reads that
+accept it also take `limit` and `detail` (`minimal`, `standard` or `full`).
+They return `items`, `total`, `returned`, `offset`, `truncated` and `degraded`.
 
-**Paging.** Every list tool also takes `offset`: page two of fifty is
-`offset: 50`. `total` always counts the whole list rather than the window, so
-`offset + returned < total` is how you know another page exists. `truncated`
-answers a different question, *this is not the whole list*, and so stays
-`true` on the last page of a walk, where everything you already read is behind
-you. Pair `offset` with `sort` when the order matters: without one the order is
-whatever the services returned, and an item can move between pages.
+For the second page of 50, pass `limit: 50` and `offset: 50`. Another page
+exists when `offset + returned < total`. The flag `truncated` means the page
+leaves out part of the list, so it stays `true` on the last page if earlier
+rows are behind you. On `get_library`, keep the same `sort` across pages.
+Without a fixed order, items can move between pages.
 
-`get_stack_health` is the exception and takes no `offset`. One `limit` budget spans
-its two lists, spent on failures before disks. A disk row is one filesystem:
-the mounts every service sees it through are folded into its `mounts` and
+**Reads without paging.** Five reads take no `offset` and return no
+top-level paging fields.
+
+- `diagnose_media` returns the query, diagnostic steps, a verdict and
+  `degraded`. It takes neither `detail` nor `limit`.
+- `get_client_settings` takes only `instance` and returns the SABnzbd service,
+  settings and servers, with `degraded` if server stats were unavailable.
+- `get_instance_options` accepts `detail` but no `limit`. It returns `items`
+  and `degraded`, sometimes with a `note`.
+- `get_media_details` returns one record with `kind` and `title`. At
+  `detail: "full"`, `limit` bounds the episodes shown for a series.
+- `get_stack_health` accepts `detail` and reports counts inside `failures`
+  and `disks`. They share one `limit`, spent on failures first.
+
+For `get_stack_health`, each disk row represents one filesystem.
+The mounts every service sees it through are folded into its `mounts` and
 `services`, named by path only at `detail: "full"`. The
 Reclaimerr or Maintainerr candidates under `cleanup`, at `detail: "full"`, take their own
 `limit` rather than sharing that budget.
@@ -236,7 +247,7 @@ arrive in `structuredContent` all the same.
 Read `total` from there rather than parsing it out of "50 of 243 item(s)",
 that sentence is prose and may be reworded.
 
-A list tool's text block is the count sentence *and then one line per item*,
+A paged list's text block is the count sentence *and then one line per item*,
 naming each item and the id a follow-up call takes:
 
 ```
@@ -326,7 +337,7 @@ gets the tool's own refusal with the remedy in it. Left out:
 the cheap one: `get_stack_health` reports permissions and endpoints only at
 `full`, `get_queue` folds a download client's row into the *arr row it belongs
 to below `full`, and a release search keeps the rejection text for `full`
-alone. Every list takes `limit` and says `truncated` rather than cutting
+alone. Every paged list takes `limit` and says `truncated` rather than cutting
 quietly, the poster cards ride in `_meta` rather than in the model's context,
 and the four resources are there so a client can attach a fact once instead of
 asking for it again.
