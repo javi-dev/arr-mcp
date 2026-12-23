@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from 'jose';
 import { describe, expect, it, vi } from 'vitest';
 import { buildApp, instructionsFor } from '../src/app.ts';
@@ -384,6 +385,20 @@ describe('the advertised tool surface', () => {
     };
 
     const listTools = (): Promise<Advertised[]> => listToolsOf(app());
+
+    it('documents every advertised tool once and counts reads and writes by annotation', async () => {
+        const tools = await listTools();
+        const doc = readFileSync(new URL('../docs/tools.md', import.meta.url), 'utf8');
+        const overview = doc.split('\n## ')[0]!;
+        const names = [...overview.matchAll(/^\|[ \t]*`([^`]+)`[ \t]*\|/gm)].map(match => match[1]);
+        expect(names.sort()).toEqual(tools.map(tool => tool.name).sort());
+
+        const reads = tools.filter(tool => tool.annotations?.readOnlyHint === true).length;
+        const writes = tools.filter(tool => tool.annotations?.readOnlyHint === false).length;
+        expect(overview).toContain(`${tools.length} tools (${reads} reads and ${writes} writes)`);
+        expect(doc.match(/\b(\d+) read tools\b/g)).toEqual([`${reads} read tools`]);
+        expect(doc.match(/\b(\d+) write tools\b/g)).toEqual([`${writes} write tools`]);
+    });
 
     /** The writes. Everything else only reads. */
     const WRITES = [

@@ -1,7 +1,7 @@
 # Tools
 
-Fifty-five of them. Twenty read and thirty-five write, and the writes are
-off until you turn them on; see [writes](writes.md).
+The full list has 55 tools (20 reads and 35 writes). Writes are off until
+you turn them on. See [writes](writes.md).
 
 | Tool | Answers |
 | --- | --- |
@@ -14,6 +14,7 @@ off until you turn them on; see [writes](writes.md).
 | `get_library` | What's in my library: joined across Radarr, Sonarr, Lidarr and your media server, and where they disagree; Lidarr artists are their own kind, joined by MusicBrainz id; Grimmory books are their own kind too |
 | `get_profile_issues` | Which quality profiles and custom formats are misconfigured, and where Profilarr has drifted from Radarr/Sonarr |
 | `get_queue` | What is downloading, across the *arr queues and every download client, and what waits in Grimmory's Bookdrop |
+| `get_client_settings` | Read selected SABnzbd settings, server configuration and usage per server |
 | `get_history` | Why did last night's download fail: grabbed, imported, failed, deleted, and what SABnzbd, NZBGet, Bazarr, Cleanuparr, Reclaimerr, Maintainerr and Shelfmark did, and what SuggestArr requested; on Grimmory, deleted books, metadata changes and scans |
 | `get_wanted` | Which episodes of a show are missing, and what has a file below cutoff |
 | `get_releases` | What an interactive search actually found, rejects included; on Shelfmark, the files on offer for a book |
@@ -32,6 +33,14 @@ off until you turn them on; see [writes](writes.md).
 | `set_monitoring` | Turn monitoring on or off: a whole series (by id or title), one season, specific episodes; on Lidarr, `level: "album"` for one album |
 | `retry_download` | Try this failed usenet download again, with its password if it needs one, or a failed or cancelled Shelfmark book |
 | `pause_downloads` | Pause, resume or throttle a download client, or one item in its queue |
+| `recheck_torrents` | Verify up to 50 qBittorrent torrents and optionally resume stopped ones that pass |
+| `add_torrent` | Add a torrent to qBittorrent from a magnet link, URL or file |
+| `set_torrent_location` | Change a torrent's save path in qBittorrent, which can move its files |
+| `rename_torrent_file` | Rename one file inside a qBittorrent torrent |
+| `set_torrent_category` | Assign an existing qBittorrent category to a torrent or clear its category |
+| `reannounce_torrent` | Ask qBittorrent to announce a running torrent to its trackers again |
+| `add_nzb` | Add an NZB to SABnzbd from a URL or file |
+| `update_client_settings` | Change selected SABnzbd settings such as pre-checks, cleanup and history retention |
 | `remove_queue_item` | Get rid of this stuck or wrong download, or with `orphaned: true` list the import-blocked downloads the *arr matched to nothing in its library; on Grimmory, discard a file waiting in the Bookdrop |
 | `remove_blocklist_item` | Let this blocklisted release be grabbed again |
 | `mark_history_failed` | Mark an *arr history event failed to blocklist an already-imported release without deleting files or needing a queue row |
@@ -248,10 +257,13 @@ carries its own hint, and `arr://health`'s is zero. Clients on the 2025
 protocol see none of this.
 
 **A client can tell the reads from the writes without reading prose.** Every
-tool carries a title and an annotation: `readOnlyHint` on the nineteen that only
-read, and on the twenty-five writes `destructiveHint`, taken from the same
-permission tier the write gate itself runs on. `idempotentHint` is absent: the
-confirmation token is single-use, so repeating a write does not repeat it.
+tool carries a title. The 20 read tools set `readOnlyHint` to `true` and omit
+`destructiveHint`. The 35 write tools set `readOnlyHint` to `false`.
+A write registered with a fixed `safe` tier sets `destructiveHint` to `false`.
+A write registered as `destructive` or whose tier depends on its arguments
+sets it to `true`, even when a particular call only needs `safe`.
+The server omits `idempotentHint` because each confirmation token works
+only once.
 
 **The server's `instructions`, returned at `initialize`, carry the rules that
 hold between tools rather than inside one**, such as what `total` counts and
