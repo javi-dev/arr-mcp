@@ -634,6 +634,7 @@ if (addService) {
     const follow = () => {
       for (const el of addService.querySelectorAll('[data-only]')) {
         el.hidden = !el.dataset.only.split(' ').includes(picker.value);
+        for (const input of el.querySelectorAll('input')) input.disabled = el.hidden;
       }
     };
     picker.addEventListener('change', follow);
