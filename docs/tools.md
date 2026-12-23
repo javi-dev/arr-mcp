@@ -1269,9 +1269,11 @@ says who. Each row with plays carries `household`:
 
 `false` is a list to look at, not proof. Tracearr knows plays only since
 `household.since`, the day its history starts, so a film seen before that day
-looks unplayed unless the media server marks it played, which also counts. A
-title without a tmdb, tvdb or imdb id is in neither answer and counted in
-`household.notJudged`. When Tracearr cannot be read the filter is refused,
+looks unplayed unless the media server marks it played, which also counts. An
+unmatched title counts towards `household.notJudged` if it lacks an id or if
+any identified play of the same kind has no id source in common with it.
+For example, a TVDB id alone cannot rule out a play recorded only by TMDB.
+When Tracearr cannot be read the filter is refused,
 because everything would look unplayed.
 
 The `delete_media` preview says the same about the one title when its files go

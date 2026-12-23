@@ -44,12 +44,12 @@ const idKeys = (kind: string, ids: ExternalIds): string[] =>
 const titleKey = (kind: Kind, title: string, year: number | undefined): string =>
     `${kind} title ${normaliseTitle(unfenced(title))}${kind === 'movie' ? ` ${year ?? ''}` : ''}`;
 
-const keysOf = (row: TracearrPlayed): string[] => {
+const identityOf = (row: TracearrPlayed) => {
     const kind: Kind = row.media_type === 'episode' ? 'series' : 'movie';
     const [tmdb, tvdb, imdb] =
         kind === 'series' ? [row.show_tmdb_id, row.show_tvdb_id, row.show_imdb_id] : [row.tmdb_id, row.tvdb_id, row.imdb_id];
-    const keys = idKeys(kind, { ...(tmdb ? { tmdb } : {}), ...(tvdb ? { tvdb } : {}), ...(imdb ? { imdb } : {}) });
-    return keys.length > 0 ? keys : [titleKey(kind, (kind === 'series' ? row.show_title : row.title) ?? '', row.year ?? undefined)];
+    const ids = { ...(tmdb ? { tmdb } : {}), ...(tvdb ? { tvdb } : {}), ...(imdb ? { imdb } : {}) };
+    return { kind, ids, title: (kind === 'series' ? row.show_title : row.title) ?? '' };
 };
 
 export class HouseholdPlays {
@@ -90,12 +90,24 @@ export class HouseholdPlays {
             const ids = await serverIds();
             const lists = await Promise.all(ids.flatMap(id => [tracearr.getPlayed(id, 'movie'), tracearr.getPlayed(id, 'episode')]));
             const index = new Map<string, TracearrPlayed[]>();
-            for (const row of lists.flat()) for (const key of keysOf(row)) index.set(key, [...(index.get(key) ?? []), row]);
-            return index;
+            // Each distinct set of id sources must be comparable before ruling out a play.
+            // There are at most seven nonempty sets per kind, even for a long history.
+            const coverage = { movie: new Map<string, (typeof ID_SOURCES)[number][]>(), series: new Map<string, (typeof ID_SOURCES)[number][]>() };
+            for (const row of lists.flat()) {
+                const { kind, ids, title } = identityOf(row);
+                const keys = idKeys(kind, ids);
+                if (keys.length === 0) keys.push(titleKey(kind, title, row.year ?? undefined));
+                else {
+                    const sources = ID_SOURCES.filter(source => ids[source] !== undefined);
+                    coverage[kind].set(sources.join(','), sources);
+                }
+                for (const key of keys) index.set(key, [...(index.get(key) ?? []), row]);
+            }
+            return { index, coverage };
         });
 
         return new HouseholdPlays(async () => {
-            const [since, index] = await Promise.all([starts(), plays()]);
+            const [since, { index, coverage }] = await Promise.all([starts(), plays()]);
             const of = (item: MergedItem): HouseholdPlay | undefined => {
                 if (item.kind !== 'movie' && item.kind !== 'series') return undefined;
                 const keys = [...idKeys(item.kind, item.ids), titleKey(item.kind, item.title, item.year)];
@@ -103,7 +115,15 @@ export class HouseholdPlays {
                 const rows = [...new Set(keys.flatMap(k => index.get(k) ?? []))];
                 return rows.length === 0 ? undefined : total(item.kind, rows);
             };
-            return { since, of, canJudge: item => (item.kind === 'movie' || item.kind === 'series') && idKeys(item.kind, item.ids).length > 0 };
+            const canJudge = (item: MergedItem): boolean => {
+                if (item.kind !== 'movie' && item.kind !== 'series') return false;
+                if (idKeys(item.kind, item.ids).length === 0) return false;
+                for (const sources of coverage[item.kind].values()) {
+                    if (!sources.some(source => item.ids[source] !== undefined)) return false;
+                }
+                return true;
+            };
+            return { since, of, canJudge };
         });
     }
 

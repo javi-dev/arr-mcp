@@ -107,6 +107,21 @@ describe('household plays: what was played', () => {
         expect(plays.of(film())).toMatchObject({ plays: 5, lastPlayed: '2026-12-10' });
     });
 
+    it('leaves incompatible show ids out of unplayed claims even with other comparable episodes', async () => {
+        const plays = await read({ rows: [episode(1, { show_tvdb_id: null }), episode(2, { show_tvdb_id: 2, show_tmdb_id: 3 })] });
+        expect(plays.of(show())).toBeUndefined();
+        expect(plays.canJudge(show())).toBe(false);
+        expect(householdSentence('Title 1', show(), plays)).toBeUndefined();
+        expect(plays.canJudge(show({ ids: { tvdb: 121361, tmdb: 4 } }))).toBe(true);
+        expect(plays.canJudge(film())).toBe(true);
+    });
+
+    it('does not confuse a missing shared movie id with a conflicting one', async () => {
+        const plays = await read({ rows: [movie({ tmdb_id: null })] });
+        expect(plays.canJudge(film())).toBe(false);
+        expect(plays.canJudge(film({ ids: { imdb: 'tt0000001' } }))).toBe(true);
+    });
+
     it('cannot judge an item without ids', async () => {
         const plays = await read({});
         expect(plays.canJudge(film())).toBe(true);

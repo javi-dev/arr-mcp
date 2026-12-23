@@ -121,7 +121,7 @@ type GetLibraryResult = {
      * `source`/`rated`/`unrated` is unaffected.
      */
     ratingCoverage?: { source: RatingSource; rated: number; unrated: number; note?: string };
-    /** Only with `household_played`: how far back plays are known, and how many items had no id to match on. */
+    /** Only with `household_played`: how far back plays are known, and how many items lacked comparable ids. */
     household?: { since: string; notJudged: number };
     /** Carried from `LibrarySnapshot.note`; a fact about the stack's config, not this call. */
     note?: string;
