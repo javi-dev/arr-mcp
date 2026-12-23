@@ -258,8 +258,10 @@ protocol see none of this.
 
 **A client can tell the reads from the writes without reading prose.** Every
 tool carries a title. The 20 read tools set `readOnlyHint` to `true` and omit
-`destructiveHint`. The 35 write tools set `readOnlyHint` to `false` and set
-`destructiveHint` to `true` only if the write requires a tier above `safe`.
+`destructiveHint`. The 35 write tools set `readOnlyHint` to `false`.
+A write registered with a fixed `safe` tier sets `destructiveHint` to `false`.
+A write registered as `destructive` or whose tier depends on its arguments
+sets it to `true`, even when a particular call only needs `safe`.
 The server omits `idempotentHint` because each confirmation token works
 only once.
 
